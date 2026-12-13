@@ -33,7 +33,8 @@ Telegram yêu cầu [Telegram Stars](https://core.telegram.org/bots/payments-sta
 - **Đối soát nạp tiền.** Khách nhận số tài khoản, số tiền và nội dung chuyển khoản duy nhất. Khi tiền đã về, so khớp cả nội dung và số tiền trên sao kê, rồi nhập mã giao dịch ngân hàng và xác nhận yêu cầu. Một mã giao dịch chỉ được duyệt một lần. Khách nhận thông báo và kiểm tra giao dịch trong Ví.
 - **Mua hàng.** Khách chọn sản phẩm, số lượng và xác nhận tổng tiền trong giỏ hàng. Shop trừ ví, ghi đơn và giữ mã giao hàng cùng lúc. Khách xem lại mã từ lịch sử đơn.
 - **Hoàn tiền.** Khách chọn đơn và gửi lý do. Duyệt yêu cầu hoàn toàn bộ tiền đơn vào ví. Mã đã giao vẫn được ghi nhận đã xuất kho. Quản trị viên xem sổ giao dịch của từng tài khoản và có thể khóa hoặc mở quyền mua hàng.
-- **Hỗ trợ và thuê bot.** Bot tạo yêu cầu chuyển đến tab Yêu cầu. Quản trị viên xử lý và gửi phản hồi qua Telegram. Tính năng thuê bot tiếp nhận yêu cầu để shop trao đổi và bàn giao.
+- **Hỗ trợ và thuê bot.** Quản trị viên tạo gói trong tab Gói thuê bot. Khách mở `/partner` để xem giá, thời hạn và gửi yêu cầu bằng mã dùng một lần từ `/portal`. Quản trị viên xử lý yêu cầu và phản hồi qua Telegram. Việc bàn giao bot do shop thực hiện.
+- **Ví demo.** `/demo` cấp một lần 200.000 điểm cho mỗi tài khoản khi shop có hàng demo. Tạo sản phẩm với tùy chọn Chỉ nhận điểm demo và nhập mã theo tiền tố `H2T-DEMO-`. Điểm mua và hoàn được ghi vào sổ ví demo riêng. Giỏ demo dùng riêng với giỏ VND.
 - **Giới thiệu.** Mỗi khách có link riêng. Đặt `REFERRAL_REWARD` bằng số VND muốn thưởng khi người được giới thiệu có khoản nạp đầu tiên được duyệt. Giá trị mặc định là 0.
 - **Thông báo hàng mới.** Khách bật theo dõi trong trang sản phẩm. Bot gửi thông báo khi shop nhập thêm mã mới cho sản phẩm đang bán.
 - **Ngôn ngữ.** Menu khách hàng có tiếng Việt và tiếng Anh. Thông báo vận hành, lỗi kiểm tra và quản trị sử dụng tiếng Việt.

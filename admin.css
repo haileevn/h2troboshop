@@ -66,7 +66,7 @@ td small { color: var(--muted); }
 form.panel { max-width: 720px; }
 label { display: grid; gap: 5px; font-size: .9rem; font-weight: 670; }
 .check { display: flex; align-items: center; }
-input:not([type=checkbox]), textarea { width: 100%; border: 1px solid #a9bdb1; border-radius: 7px; padding: 8px 10px; color: var(--text); font: inherit; background: #fff; }
+input:not([type=checkbox]), textarea, select { width: 100%; border: 1px solid #a9bdb1; border-radius: 7px; padding: 8px 10px; color: var(--text); font: inherit; background: #fff; }
 textarea { min-height: 85px; resize: vertical; }
 button, .button { font: inherit; font-size: .9rem; font-weight: 700; background: var(--forest); color: #fff; border: 1px solid transparent; border-radius: 7px; padding: 8px 12px; text-decoration: none; cursor: pointer; }
 button:hover, .button:hover { filter: brightness(1.15); }

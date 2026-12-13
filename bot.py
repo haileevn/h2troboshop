@@ -6,14 +6,15 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from shop import BRAND, MAX_QUANTITY, ShopError, integer, money, positive_id, tier_pairs
+from shop import BRAND, DEMO_CREDIT, MAX_QUANTITY, WALLET_LABELS, ShopError, integer, money, payment_units, positive_id, tier_pairs
 
 COMMANDS = {
     "start": "Trang chủ", "catalog": "Danh mục", "menu": "Danh mục",
     "search": "Tìm sản phẩm", "cart": "Giỏ hàng", "wallet": "Ví và nạp tiền",
     "history": "Lịch sử", "refund": "Yêu cầu hoàn tiền", "apikey": "Quản lý API key",
     "lang": "Ngôn ngữ", "contact": "Hỗ trợ", "rentbot": "Yêu cầu thuê bot",
-    "ref": "Giới thiệu bạn bè", "help": "Hướng dẫn",
+    "ref": "Giới thiệu bạn bè", "help": "Hướng dẫn", "demo": "Nhận điểm ví demo",
+    "portal": "Mã gửi yêu cầu qua cổng đối tác", "paysupport": "Hỗ trợ thanh toán",
 }
 LABELS = (
     ("🛍️ Danh mục", "🛍️ Catalog", "catalog"),
@@ -90,6 +91,7 @@ class Bot:
         self.bank = [os.getenv(var, "").strip() for var in ("BANK_NAME", "BANK_ACCOUNT", "BANK_HOLDER")]
         self.support = os.getenv("SUPPORT_TELEGRAM", "").strip().lstrip("@")
         self.news = os.getenv("NEWS_CHANNEL", "").strip().lstrip("@")
+        self.partner_url = os.getenv("ADMIN_ORIGIN", "").strip().rstrip("/")
 
     def run(self):
         me = self.api.call("getMe", {})
@@ -119,8 +121,11 @@ class Bot:
     def notifications(self):
         rows = self.shop.query("SELECT * FROM notifications WHERE state='pending' ORDER BY id LIMIT 30")
         for row in rows:
+            payload = {"chat_id": row["user_id"], "text": row["message"]}
+            if row["product_id"]:
+                payload["reply_markup"] = {"inline_keyboard": [[button("Xem sản phẩm", f'item:{row["product_id"]}')]]}
             try:
-                self.api.call("sendMessage", {"chat_id": row["user_id"], "text": row["message"]})
+                self.api.call("sendMessage", payload)
             except TelegramError as error:
                 if error.code not in (400, 403):
                     raise
@@ -196,7 +201,9 @@ class Chat:
 
     def command(self, cmd, args=""):
         if cmd == "start":
-            if self.user["language"] is None:
+            if re.fullmatch(r"item_\d{1,16}", args):
+                self.product(positive_id(args[5:]))
+            elif self.user["language"] is None:
                 self.language()
             else:
                 self.home()
@@ -221,10 +228,30 @@ class Chat:
             self.refund_reason(positive_id(args)) if args else self.refund()
         elif cmd == "lang":
             self.language()
-        elif cmd == "contact":
+        elif cmd in ("contact", "paysupport"):
             self.support()
         elif cmd == "rentbot":
-            self.prompt("rent", "Mô tả bot bạn muốn thuê và cách liên hệ.", "Describe the bot you need and how to contact you.")
+            rows = [[button(self.tr("Gửi yêu cầu thuê qua Telegram", "Request via Telegram"), "rent_chat")]]
+            if self.bot.partner_url:
+                rows[:0] = [[{"text": self.tr("Xem gói thuê", "Browse plans"), "url": self.bot.partner_url + "/partner"}],
+                            [button(self.tr("Lấy mã gửi yêu cầu", "Get a submission code"), "portal")]]
+            self.send(self.tr("🤖 Thuê bot bán hàng", "🤖 Rent a shop bot"), rows)
+        elif cmd == "portal":
+            if not self.bot.partner_url:
+                raise ShopError("Chưa cấu hình cổng đối tác.")
+            code = self.shop.partner_code(self.uid)
+            self.send(self.tr(f"Mã gửi yêu cầu dùng một lần trong 10 phút:\n{code}",
+                              f"Single-use request code, valid for 10 minutes:\n{code}"),
+                      [[{"text": self.tr("Mở cổng đối tác", "Open partner portal"),
+                         "url": self.bot.partner_url + "/partner"}]], private=True)
+        elif cmd == "demo":
+            created = self.shop.claim_demo(self.uid)
+            message = self.tr(f"Đã nạp {payment_units(DEMO_CREDIT, True)}.", "Added 200,000 demo points.") if created else self.tr(
+                "Bạn đã nhận điểm demo trước đó.", "You already claimed your demo points.")
+            self.send(message + "\n" + self.tr("Chọn sản phẩm DEMO để mua thử. Điểm demo chỉ dùng cho hàng mẫu.",
+                                               "Demo points are valid for test products only."),
+                      [[button(self.tr("Xem sản phẩm demo", "Browse demo products"), "demo_products:0"),
+                        button(self.tr("Ví", "Wallet"), "wallet")]])
         elif cmd == "apikey":
             label = self.tr("Tạo / đổi khóa API", "Create / rotate API key")
             self.send(self.tr("Khóa API cho phép đọc ví và mua hàng từ API. Giữ khóa ở nơi an toàn.",
@@ -277,7 +304,7 @@ class Chat:
         self.send(self.tr("🛍️ Danh mục", "🛍️ Catalog") if categories else
                   self.tr("Shop chưa có sản phẩm.", "There are no products yet."), rows)
 
-    def list_products(self, *, category_id=None, search=None, page=0):
+    def list_products(self, *, category_id=None, search=None, page=0, demo=None):
         category = None
         if category_id:
             product = self.shop.product(category_id)
@@ -287,10 +314,10 @@ class Chat:
         if search is not None:
             search = search[:100]
             self.shop.preferences(self.uid, state=f"results:{search}")
-        products = self.shop.products(category=category, search=search, limit=9, offset=page * 8)
-        rows = [[button(f'{p["name"][:45]} · {money(p["price"])} · {p["available"]}', f'item:{p["id"]}')]
+        products = self.shop.products(category=category, search=search, demo=demo, limit=9, offset=page * 8)
+        rows = [[button(f'{p["name"][:38]} · {payment_units(p["price"], p["demo"])} · {p["available"]}', f'item:{p["id"]}')]
                 for p in products[:8]]
-        prefix = f"cat:{category_id}" if category_id else "searchpage"
+        prefix = "demo_products" if demo else f"cat:{category_id}" if category_id else "searchpage"
         nav = []
         if page > 0:
             nav.append(button("‹", f"{prefix}:{page - 1}"))
@@ -299,7 +326,8 @@ class Chat:
         if nav:
             rows.append(nav)
         rows.append([button(self.tr("Danh mục", "Catalog"), "catalog")])
-        self.send(category or self.tr("Kết quả tìm kiếm", "Search results") if products else
+        title = self.tr("Sản phẩm demo", "Demo products") if demo else category or self.tr("Kết quả tìm kiếm", "Search results")
+        self.send(title if products else
                   self.tr("Không tìm thấy vật phẩm.", "No products found."), rows)
 
     def product(self, pid):
@@ -308,15 +336,18 @@ class Chat:
             raise ShopError("Sản phẩm không còn bán.")
         available = product["available"]
         subscribed = self.shop.one("SELECT 1 FROM subscriptions WHERE user_id=? AND product_id=?", self.uid, pid)
-        text = f'{product["name"]}\n{product["category"]}\n💳 {money(product["price"])}'
+        price = payment_units(product["price"], product["demo"])
+        text = f'{product["name"]}\n{product["category"]}\n💳 {price}'
         text += self.tr(f"\n📦 Còn {available}", f"\n📦 {available} available")
         if product["description"]:
             text += f'\n\n{product["description"]}'
         for threshold, price in tier_pairs(product["tiers"]):
-            text += self.tr(f"\nTừ {threshold} · {money(price)}/cái", f"\nFrom {threshold} · {money(price)} each")
+            units = payment_units(price, product["demo"])
+            text += self.tr(f"\nTừ {threshold} · {units}/cái", f"\nFrom {threshold} · {units} each")
         rows = []
         if available:
-            rows.append([button(self.tr("Chọn số lượng", "Choose quantity"), f"quantity:{pid}")])
+            rows.append([button(self.tr("Chọn 1", "Select one"), f"quickadd:{pid}"),
+                         button(self.tr("Chọn số lượng", "Choose quantity"), f"quantity:{pid}")])
         if subscribed:
             rows.append([button(self.tr("Tắt báo có hàng", "Disable restock alerts"), f"unfollow:{pid}")])
         else:
@@ -330,12 +361,14 @@ class Chat:
             self.send(self.tr("Giỏ hàng đang trống.", "Your cart is empty."),
                       [[button(self.tr("Danh mục", "Catalog"), "catalog")]])
             return
-        text = self.tr(f"🛒 Giỏ hàng · {money(total)}", f"🛒 Cart · {money(total)}")
+        demo = all(item["demo"] for item in items)
+        displayed_total = payment_units(total, demo)
+        text = self.tr(f"🛒 Giỏ hàng · {displayed_total}", f"🛒 Cart · {displayed_total}")
         rows = []
         for item in items[page * 8:page * 8 + 8]:
             pid = item["id"]
             warning = " ⚠️" if not item["active"] or item["available"] < item["qty"] else ""
-            text += f'\n{item["qty"]} × {item["name"]} · {money(item["price"])}{warning}'
+            text += f'\n{item["qty"]} × {item["name"]} · {payment_units(item["price"], item["demo"])}{warning}'
             rows.append([button(self.tr("Sửa", "Edit") + f" · {item['name'][:30]}", f"quantity:{pid}"),
                          button(self.tr("Bỏ", "Remove"), f"remove:{pid}")])
         nav = []
@@ -345,19 +378,24 @@ class Chat:
             nav.append(button("›", f"cartpage:{page + 1}"))
         if nav:
             rows.append(nav)
-        rows.append([button(self.tr("Xác nhận trả bằng ví", "Confirm wallet payment"), f"buy:{signature}")])
+        label = self.tr("Dùng điểm demo", "Use demo points") if demo else self.tr("Xác nhận trả bằng ví", "Confirm wallet payment")
+        rows.append([button(label, f"buy:{signature}")])
         rows.append([button(self.tr("Ví", "Wallet"), "wallet")])
         self.send(text, rows)
 
     def wallet(self):
-        user = self.shop.one("SELECT balance FROM users WHERE id=?", self.uid)
+        user = self.shop.one("SELECT balance,demo_balance FROM users WHERE id=?", self.uid)
         rows = [[button(self.tr("Nạp tiền", "Top up"), "deposit")],
                 [button(self.tr("Lịch sử giao dịch", "Wallet history"), "ledger:0")]]
         pending = self.shop.query("""SELECT id,amount FROM deposits WHERE user_id=?
                                      AND status='pending' ORDER BY id DESC""", self.uid)
         for dep in pending:
             rows.append([button(f'#{dep["id"]} · {money(dep["amount"])}', f'deposit_detail:{dep["id"]}')])
-        self.send(self.tr(f'💰 Số dư · {money(user["balance"])}', f'💰 Balance · {money(user["balance"])}'), rows)
+        balance = self.tr(f'💰 Số dư · {money(user["balance"])}', f'💰 Balance · {money(user["balance"])}')
+        if self.shop.one("SELECT 1 FROM products WHERE demo=1 AND active=1") or user["demo_balance"]:
+            balance += f'\n🧪 Ví demo · {payment_units(user["demo_balance"], True)}'
+            rows.append([button(self.tr("Thử ví demo", "Try demo wallet"), "demo")])
+        self.send(balance, rows)
 
     def deposit_menu(self):
         if not all(self.bot.bank):
@@ -391,16 +429,17 @@ class Chat:
             rows = self.shop.query("SELECT * FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 9 OFFSET ?",
                                    self.uid, page * 8)
             title = self.tr("📜 Giao dịch ví", "📜 Wallet transactions")
-            kinds = {"deposit": ("Nạp tiền", "Top-up"), "purchase": ("Mua hàng", "Purchase"),
-                     "refund": ("Hoàn tiền", "Refund"), "referral": ("Giới thiệu", "Referral")}
-            title += "".join(f'\n{self.tr(*kinds[r["kind"]])} · {money(r["amount"])} · {r["created"][:10]}'
+            english = {"deposit": "Top-up", "purchase": "Purchase", "refund": "Refund", "referral": "Referral",
+                       "demo_credit": "Demo top-up", "demo_purchase": "Demo purchase", "demo_refund": "Demo refund"}
+            title += "".join(f'\n{self.tr(WALLET_LABELS[r["kind"]], english[r["kind"]])} · '
+                             f'{payment_units(r["amount"], r["kind"].startswith("demo_"))} · {r["created"][:10]}'
                              for r in rows[:8])
             keyboard = []
         else:
             rows = self.shop.query("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 9 OFFSET ?",
                                    self.uid, page * 8)
             title = self.tr("📜 Đơn hàng", "📜 Orders")
-            keyboard = [[button(f'#{r["id"]} · {money(r["total"])}' +
+            keyboard = [[button(f'#{r["id"]} · {payment_units(r["total"], r["demo"])}' +
                                 (self.tr(" · Đã hoàn", " · Refunded") if r["status"] == "refunded" else ""),
                                 f'order:{r["id"]}')] for r in rows[:8]]
             keyboard.append([button(self.tr("Giao dịch ví", "Wallet transactions"), "ledger:0")])
@@ -421,8 +460,8 @@ class Chat:
         if order["status"] == "refunded":
             self.send(self.tr(f"Đơn #{oid} đã hoàn tiền.", f"Order #{oid} was refunded."))
             return
-        header = self.tr(f'✅ Đơn #{oid} · {money(order["total"])}',
-                         f'✅ Order #{oid} · {money(order["total"])}')
+        total = payment_units(order["total"], order["demo"])
+        header = self.tr(f'✅ Đơn #{oid} · {total}', f'✅ Order #{oid} · {total}')
         text = [header]
         for line in order["lines"]:
             text.extend(["", f'{line["name"]} × {line["quantity"]}', *line["codes"]])
@@ -435,13 +474,13 @@ class Chat:
             }, document=(f"H2T-{oid}.txt", receipt))
 
     def refund(self):
-        rows = self.shop.query("""SELECT o.id,o.total FROM orders o WHERE o.user_id=? AND o.status='done'
+        rows = self.shop.query("""SELECT o.id,o.total,o.demo FROM orders o WHERE o.user_id=? AND o.status='done'
                                   AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.order_id=o.id
                                                   AND t.status='pending') ORDER BY id DESC LIMIT 10""", self.uid)
         self.send(self.tr("Chọn một đơn để gửi yêu cầu hoàn tiền. Đơn cũ: /refund ID",
                           "Choose an order to request a refund. Older orders: /refund ID")
                   if rows else self.tr("Chưa có đơn có thể yêu cầu hoàn tiền.", "No eligible orders."),
-                  [[button(f'#{r["id"]} · {money(r["total"])}', f'refund_order:{r["id"]}')] for r in rows])
+                  [[button(f'#{r["id"]} · {payment_units(r["total"], r["demo"])}', f'refund_order:{r["id"]}')] for r in rows])
 
     def support(self):
         rows = [[button(self.tr("Gửi yêu cầu hỗ trợ", "Create support request"), "support_ticket")]]
@@ -472,6 +511,13 @@ class Chat:
             self.list_products(search=state[8:], page=integer(arg, 0, 10000))
         elif cmd == "item":
             self.product(positive_id(arg))
+        elif cmd == "demo_products":
+            self.list_products(demo=1, page=integer(arg, 0, 10000))
+        elif cmd == "quickadd":
+            self.shop.cart_set(self.uid, positive_id(arg), 1)
+            self.cart()
+        elif cmd == "rent_chat":
+            self.prompt("rent", "Mô tả bot bạn muốn thuê và cách liên hệ.", "Describe the bot you need and how to contact you.")
         elif cmd == "quantity":
             pid = positive_id(arg)
             self.prompt(f"qty:{pid}", "Nhập số lượng (1–100), hoặc 0 để bỏ khỏi giỏ.",

@@ -11,11 +11,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from shop import BRAND, MAX_MONEY, MAX_QUANTITY, ShopError, digest, integer, money, positive_id
+from shop import BRAND, MAX_MONEY, MAX_QUANTITY, WALLET_LABELS, ShopError, digest, integer, money, payment_units, positive_id
 
 TABS = {
     "/": "Tổng quan", "/products": "Sản phẩm", "/deposits": "Nạp tiền",
-    "/orders": "Đơn hàng", "/users": "Tài khoản", "/tickets": "Yêu cầu",
+    "/orders": "Đơn hàng", "/users": "Tài khoản", "/tickets": "Yêu cầu", "/partners": "Gói thuê bot",
 }
 STATUS = {
     "pending": "Đang chờ", "done": "Đã giao", "approved": "Đã duyệt",
@@ -97,6 +97,40 @@ class Admin:
                          f'<form method="post" action="/login" class="panel fields">{password}'
                          '<button>Đăng nhập</button></form>', notice=notice)
 
+    def partner_page(self, notice=""):
+        plans = self.shop.query("SELECT * FROM partner_plans WHERE active=1 ORDER BY price,id")
+        if not plans:
+            return self.page("/partner", "Cổng đối tác", '<div class="empty">Chưa có gói thuê đang mở. '
+                             'Gõ /rentbot trong Telegram để trao đổi với shop.</div>', notice=notice)
+        cards = []
+        for plan in plans:
+            price = money(plan["price"]) if plan["price"] else "Báo giá theo yêu cầu"
+            cards.append(f'<article class="panel"><h2>{esc(plan["name"])}</h2>'
+                         f'<p><strong>{price} · {plan["days"]} ngày</strong></p>'
+                         f'<p>{esc(plan["description"])}</p></article>')
+        options = "".join(f'<option value="{p["id"]}">{esc(p["name"])}</option>' for p in plans)
+        content = ('<div class="metrics">' + "".join(cards) + '</div>'
+                   '<p>Gõ /portal trong bot Telegram để nhận mã gửi yêu cầu dùng một lần.</p>'
+                   '<form method="post" action="/partner" class="panel fields">'
+                   f'<label>Gói thuê<select name="plan_id" required>{options}</select></label>'
+                   + field("Mã gửi yêu cầu", "code", required=True, attrs='maxlength="24" autocomplete="off"')
+                   + field("Nhu cầu sử dụng", "details", kind="textarea", required=True, attrs='maxlength="560"')
+                   + '<button>Gửi yêu cầu thuê</button></form>')
+        return self.page("/partner", "Cổng đối tác", content, notice=notice)
+
+    def edit_plan(self, session, plan):
+        plan_id = plan.get("id", "")
+        name = plan.get("name", "")
+        fields = (field("Tên gói", "name", name, required=True, attrs="maxlength=100"),
+                  field("Thời hạn (ngày)", "days", plan.get("days", 30), kind="number", required=True, attrs="min=1 max=365"),
+                  field("Giá VND (0 để báo giá)", "price", plan.get("price", 0), kind="number", required=True,
+                        attrs=f"min=0 max={MAX_MONEY}"),
+                  field("Mô tả", "description", plan.get("description", ""), kind="textarea", attrs="maxlength=600"),
+                  '<label class="check"><input type="checkbox" name="active" value="1" ' +
+                  ("checked" if plan.get("active", 1) else "") + '> Mở nhận yêu cầu</label>')
+        return self.form(session, "partner_plan", {"id": plan_id}, "".join(fields) +
+                         ('<button>Lưu gói</button>' if plan_id else '<button>Thêm gói</button>'), "panel fields")
+
     def section(self, path, params, session):
         page = integer(params.get("page", "0"), 0, 100000)
         uid = positive_id(params["uid"]) if params.get("uid") else None
@@ -108,7 +142,7 @@ class Admin:
             stats = (
                 ("Tài khoản", "SELECT count(*) n FROM users", False),
                 ("Ví khách hàng", "SELECT coalesce(sum(balance),0) n FROM users", True),
-                ("Đơn đã giao", "SELECT count(*) n FROM orders WHERE status='done'", False),
+                ("Đơn thật đã giao", "SELECT count(*) n FROM orders WHERE status='done' AND demo=0", False),
                 ("Nạp đang chờ", "SELECT count(*) n FROM deposits WHERE status='pending'", False),
             )
             cards = []
@@ -133,6 +167,8 @@ class Admin:
                 field("Mô tả", "description", product.get("description"), kind="textarea", attrs="maxlength=1200"),
                 '<label class="check"><input type="checkbox" name="active" value="1" ' +
                 ("checked" if product.get("active", 1) else "") + '> Hiển thị trong Telegram</label>',
+                '<label class="check"><input type="checkbox" name="demo" value="1" ' +
+                ("checked" if product.get("demo") else "") + '> Chỉ nhận điểm demo</label>',
             )
             html = self.form(session, "product", {"id": pid or ""}, "".join(fields) +
                              '<button>Lưu sản phẩm</button>', "panel fields")
@@ -150,7 +186,7 @@ class Admin:
                 '<button class="secondary">Tìm</button></form>' + link("/product", "Thêm sản phẩm", "button") + "</div>"
             )
             content = toolbar + table(("Sản phẩm", "Danh mục", "Giá", "Trong kho", "Hiển thị"),
-                [(link(f'/product?id={p["id"]}', p["name"]), esc(p["category"]), money(p["price"]),
+                [(link(f'/product?id={p["id"]}', p["name"]), esc(p["category"]), payment_units(p["price"], p["demo"]),
                   str(p["available"]), "Có" if p["active"] else "Ẩn") for p in products[:25]])
             count = len(products)
         elif path == "/deposits":
@@ -168,8 +204,8 @@ class Admin:
                 order = s.order(summary["user_id"], oid)
                 return f"Đơn #{oid}", '<section class="panel">' + table(
                     ("Sản phẩm", "Số lượng", "Đơn giá"),
-                    [(esc(row["name"]), str(row["quantity"]), money(row["price"])) for row in order["lines"]]
-                ) + f'<p><strong>{money(order["total"])}</strong> · {badge(order["status"])}</p></section>'
+                    [(esc(row["name"]), str(row["quantity"]), payment_units(row["price"], order["demo"])) for row in order["lines"]]
+                ) + f'<p><strong>{payment_units(order["total"], order["demo"])}</strong> · {badge(order["status"])}</p></section>'
             records = s.query(f"SELECT * FROM orders {where} ORDER BY id DESC LIMIT 26 OFFSET ?", uid, uid, offset)
             content = table(("Đơn", "Khách hàng", "Tổng tiền", "Trạng thái", "Ngày tạo"),
                             [self.order_row(row) for row in records[:25]])
@@ -191,9 +227,16 @@ class Admin:
                 changes = s.query("SELECT * FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 50", uid)
                 content += '<section class="panel"><h2>50 giao dịch ví gần nhất</h2>' + table(
                     ("Giao dịch", "Biến động", "Số dư", "Ngày tạo"), [
-                        (esc(KINDS[r["kind"]]), money(r["amount"]), money(r["balance"]), esc(r["created"])) for r in changes
+                        (esc(WALLET_LABELS[r["kind"]]), payment_units(r["amount"], r["kind"].startswith("demo_")),
+                         payment_units(r["balance"], r["kind"].startswith("demo_")), esc(r["created"])) for r in changes
                     ]) + "</section>"
             count = len(records)
+        elif path == "/partners":
+            plans = s.query("SELECT * FROM partner_plans ORDER BY id DESC LIMIT 26 OFFSET ?", offset)
+            content = link("/partner", "Xem cổng đối tác", "button secondary") + '<h2>Thêm gói thuê</h2>'
+            content += self.edit_plan(session, {})
+            content += "".join(f'<h2>{esc(plan["name"])}</h2>' + self.edit_plan(session, plan) for plan in plans[:25])
+            count = len(plans)
         else:
             records = s.query(f"""SELECT * FROM tickets {where} ORDER BY status<>'pending',id DESC
                                   LIMIT 26 OFFSET ?""", uid, uid, offset)
@@ -213,7 +256,7 @@ class Admin:
     @staticmethod
     def order_row(row):
         return (link(f'/orders?id={row["id"]}', f'#{row["id"]}'),
-                link(f'/users?uid={row["user_id"]}', row["user_id"]), money(row["total"]),
+                link(f'/users?uid={row["user_id"]}', row["user_id"]), payment_units(row["total"], row["demo"]),
                 badge(row["status"]), esc(row["created"]))
 
     def deposit_row(self, row, session):
@@ -233,7 +276,8 @@ class Admin:
         controls = self.form(session, "block", {"id": uid, "blocked": 1 - row["blocked"]},
                              '<button class="secondary">' + ("Mở khóa" if row["blocked"] else "Khóa mua hàng") + "</button>")
         return (link(f"/users?uid={uid}", row["name"] or uid) +
-                f'<br><small>{esc(row["username"])} · {uid}</small>', money(row["balance"]),
+                f'<br><small>{esc(row["username"])} · {uid}</small>', money(row["balance"]) +
+                (f'<br><small>{payment_units(row["demo_balance"], True)}</small>' if row["demo_balance"] else ""),
                 "Đang khóa" if row["blocked"] else "Hoạt động",
                 link(f"/orders?uid={uid}", "Đơn") + " · " + link(f"/deposits?uid={uid}", "Nạp"), controls)
 
@@ -255,6 +299,9 @@ class Admin:
         decision = data.get("decision")
         if action == "product":
             return f'/product?id={self.shop.save_product(data)}', "Đã lưu sản phẩm."
+        if action == "partner_plan":
+            self.shop.save_partner_plan(data)
+            return "/partners", "Đã lưu gói thuê."
         pid = positive_id(data.get("id"))
         if action == "stock":
             count = self.shop.import_stock(pid, data.get("codes", ""))
@@ -375,9 +422,10 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"balance": user["balance"], "currency": "VND"})
         elif self.command == "GET" and path == "/api/v1/products":
             page = integer(params.get("page", "0"), 0, 10000)
-            products = shop.products(search=params.get("q", "")[:100], limit=51, offset=page * 50)
+            products = shop.products(search=params.get("q", "")[:100], demo=0, limit=51, offset=page * 50)
             for product in products:
                 product.pop("search")
+                product.pop("demo")
             self.json({"items": products[:50], "next_page": page + 1 if len(products) > 50 else None})
         elif self.command == "GET" and re.fullmatch(r"/api/v1/orders/\d{1,16}", path):
             self.json(shop.order(uid, positive_id(path.rsplit("/", 1)[1])))
@@ -419,6 +467,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and path == "/admin.css":
                 self.send(STYLE.read_text(), kind="text/css; charset=utf-8")
                 return
+            if self.command == "GET" and path == "/partner":
+                self.send(self.admin.partner_page(params.get("notice", "")[:500]))
+                return
             if self.command == "POST":
                 expected_origin = self.admin.origin or "http://" + self.headers.get("Host", "")
                 origin = self.headers.get("Origin")
@@ -428,6 +479,12 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if path == "/login":
                     self.login(self.inputs())
+                    return
+                if path == "/partner":
+                    data = self.inputs()
+                    tid = self.admin.shop.partner_request(data.get("code", ""), positive_id(data.get("plan_id")),
+                                                          data.get("details", ""))
+                    self.redirect("/partner", notice=f"Đã gửi yêu cầu #{tid}. Shop sẽ phản hồi qua Telegram.")
                     return
             sid = self.session()
             if not sid:
@@ -457,6 +514,8 @@ class Handler(BaseHTTPRequestHandler):
             message = str(error) if isinstance(error, ShopError) else "Yêu cầu không hợp lệ."
             if api:
                 self.json({"error": message}, 400)
+            elif path == "/partner":
+                self.send(self.admin.partner_page(message), 400)
             else:
                 self.send(self.admin.page("/", "Không thể xử lý yêu cầu",
                                           link("/", "Về tổng quan"), sid, message), 400)

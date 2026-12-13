@@ -13,6 +13,7 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
       SECURE_COOKIE: "1"
       ADMIN_ORIGIN: https://roboshop.h2t.dev
+      REFERRAL_REWARD: ${REFERRAL_REWARD:-0}
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8787/healthz', timeout=3).close()"]
       interval: 15s
@@ -31,6 +32,7 @@ services:
       - shop-data:/app/data
     environment:
       DATABASE: /app/data/shop.sqlite3
+      ADMIN_ORIGIN: https://roboshop.h2t.dev
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?}
       BANK_NAME: ${BANK_NAME:-}
       BANK_ACCOUNT: ${BANK_ACCOUNT:-}
