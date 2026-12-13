@@ -22,6 +22,8 @@ dig +short roboshop.h2t.dev A
    | `BANK_NAME`, `BANK_ACCOUNT`, `BANK_HOLDER` | Thông tin nhận chuyển khoản, cấu hình khi mở luồng ví VND. |
    | `SUPPORT_TELEGRAM`, `NEWS_CHANNEL` | Username Telegram của hỗ trợ và kênh tin, tùy chọn. |
    | `MIN_DEPOSIT`, `REFERRAL_REWARD` | Mặc định lần lượt là `10000` và `0` VND. |
+   | `PARTNER_TOKEN_KEY` | Tùy chọn để nhận webhook bot Partner. Tạo khóa Fernet bằng `python3 -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'` rồi lưu ở runtime. |
+   | `PARTNER_RESERVED_BOT_USERNAME` | Mặc định `H2TRoboShopBot`. Username giữ riêng cho bot chính. |
 
 5. Dừng tiến trình `python3 run.py bot` trên máy cục bộ trước khi deploy với cùng token. Mỗi token dùng một tiến trình polling. Nếu chạy từ terminal, nhấn `Ctrl+C` trong terminal của bot. Giữ một bản triển khai bot đang hoạt động trên Coolify và tránh dùng chung token với PR preview.
 6. Chọn **Deploy**. Mở [trang đăng nhập](https://roboshop.h2t.dev/login), kiểm tra [health check](https://roboshop.h2t.dev/healthz) trả về `ok`, rồi gửi `/start` cho [bot](https://t.me/H2TRoboShopBot). Log service `bot` sẽ có dòng `Telegram: @H2TRoboShopBot` nếu kết nối thành công.

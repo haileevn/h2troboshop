@@ -14,7 +14,7 @@ COMMANDS = {
     "history": "Lịch sử", "refund": "Yêu cầu hoàn tiền", "apikey": "Quản lý API key",
     "lang": "Ngôn ngữ", "contact": "Hỗ trợ", "rentbot": "Yêu cầu thuê bot",
     "ref": "Giới thiệu bạn bè", "help": "Hướng dẫn", "demo": "Nhận điểm ví demo",
-    "portal": "Mã gửi yêu cầu qua cổng đối tác", "paysupport": "Hỗ trợ thanh toán",
+    "portal": "Mã đăng nhập cổng đối tác", "paysupport": "Hỗ trợ thanh toán",
 }
 LABELS = (
     ("🛍️ Danh mục", "🛍️ Catalog", "catalog"),
@@ -233,15 +233,15 @@ class Chat:
         elif cmd == "rentbot":
             rows = [[button(self.tr("Gửi yêu cầu thuê qua Telegram", "Request via Telegram"), "rent_chat")]]
             if self.bot.partner_url:
-                rows[:0] = [[{"text": self.tr("Xem gói thuê", "Browse plans"), "url": self.bot.partner_url + "/partner"}],
-                            [button(self.tr("Lấy mã gửi yêu cầu", "Get a submission code"), "portal")]]
+                rows[:0] = [[{"text": self.tr("Xem gói thuê", "Browse plans"), "url": self.bot.partner_url + "/partner/request"}],
+                            [button(self.tr("Lấy mã đăng nhập", "Get a login code"), "portal")]]
             self.send(self.tr("🤖 Thuê bot bán hàng", "🤖 Rent a shop bot"), rows)
         elif cmd == "portal":
             if not self.bot.partner_url:
                 raise ShopError("Chưa cấu hình cổng đối tác.")
             code = self.shop.partner_code(self.uid)
-            self.send(self.tr(f"Mã gửi yêu cầu dùng một lần trong 10 phút:\n{code}",
-                              f"Single-use request code, valid for 10 minutes:\n{code}"),
+            self.send(self.tr(f"Mã đăng nhập Partner dùng một lần trong 10 phút:\n{code}",
+                              f"Single-use Partner login code, valid for 10 minutes:\n{code}"),
                       [[{"text": self.tr("Mở cổng đối tác", "Open partner portal"),
                          "url": self.bot.partner_url + "/partner"}]], private=True)
         elif cmd == "demo":

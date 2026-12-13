@@ -84,3 +84,21 @@ button.secondary, .button.secondary { background: #f4f8f4; color: var(--forest);
   nav a { padding: 7px 10px; }
   main { padding-top: 24px; }
 }
+
+/* Admin uses the same typography and spacing as Partner, with its own workspace color. */
+body:not(.p-layout):not(.p-login) {
+  --paper: #f5f8fa;
+  --text: #162c3e;
+  --muted: #526778;
+  --line: #dce6ed;
+  --forest: #193d55;
+  --accent: #d8edf6;
+}
+.layout > aside { background: #163046; padding-top: 23px; }
+.layout > aside .brand i { background: #bde7f7; color: #12334b; }
+.layout > aside nav a.selected { background: #cdeaf7; color: #18394f; }
+.layout:not(.p-layout) > main { padding-top: 0; }
+.admin-top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; min-height: 61px; margin: 0 0 26px; border-bottom: 1px solid var(--line); color: #4d6678; font-size: .9rem; }
+.admin-top a { color: #225573; }
+.layout .metric { box-shadow: 0 3px 12px #1d405908; }
+.signin:not(.p-login) { background: radial-gradient(ellipse at 20% 10%, #dceef7, #f5f8fa 50%); min-height: 100vh; }

@@ -5,3 +5,7 @@
 !web.py
 !run.py
 !admin.css
+!partner.py
+!partner_views.py
+!partner.css
+!requirements.txt

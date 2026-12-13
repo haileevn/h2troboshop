@@ -16,7 +16,7 @@ Mở [quản trị demo](http://127.0.0.1:8787/login) và đăng nhập bằng m
 
 1. Tạo bot qua [@BotFather](https://t.me/BotFather). Chọn tên hiển thị **H2T ROBOSHOP** và một username còn trống kết thúc bằng `bot`. Bot sẽ tự đặt tên hiển thị và menu lệnh khi khởi động.
 2. Tạo cấu hình riêng tư bằng `cp .env.example .env && chmod 600 .env`. Điền `TELEGRAM_BOT_TOKEN` và `ADMIN_PASSWORD` (tối thiểu 12 ký tự). Điền `BANK_NAME`, `BANK_ACCOUNT`, `BANK_HOLDER` để mở chức năng nạp tiền. `SUPPORT_TELEGRAM` và `NEWS_CHANNEL` nhận username Telegram nếu shop có kênh hỗ trợ hoặc thông báo.
-3. Từ cùng thư mục dự án, chạy hai tiến trình sau. Dùng một tiến trình bot cho mỗi token.
+3. Từ cùng thư mục dự án, chạy hai tiến trình sau. Dùng một tiến trình bot cho mỗi token. Chế độ kết nối bot Partner dùng `cryptography`, được cài sẵn trong image Docker. Khi chạy trực tiếp Python với chế độ này, cài `python3 -m pip install -r requirements.txt`.
 
 ```sh
 python3 run.py admin
@@ -38,6 +38,20 @@ Telegram yêu cầu [Telegram Stars](https://core.telegram.org/bots/payments-sta
 - **Giới thiệu.** Mỗi khách có link riêng. Đặt `REFERRAL_REWARD` bằng số VND muốn thưởng khi người được giới thiệu có khoản nạp đầu tiên được duyệt. Giá trị mặc định là 0.
 - **Thông báo hàng mới.** Khách bật theo dõi trong trang sản phẩm. Bot gửi thông báo khi shop nhập thêm mã mới cho sản phẩm đang bán.
 - **Ngôn ngữ.** Menu khách hàng có tiếng Việt và tiếng Anh. Thông báo vận hành, lỗi kiểm tra và quản trị sử dụng tiếng Việt.
+
+## Cổng đối tác
+
+Mở `/partner` rồi lấy mã đăng nhập dùng một lần từ `/portal` trên Telegram. Tài khoản đối tác có phiên đăng nhập riêng và dữ liệu theo Telegram ID. Trang quản trị chính dùng mật khẩu riêng như trước.
+
+1. Trong **Thông tin shop**, lưu tên, điều khoản và xác nhận mở bán thử.
+2. Trong **Ví vốn**, nạp điểm thử. Trong **Thanh toán**, bật ví khách demo và mô phỏng một lệnh nạp. Nhập hai số khác nhau để thử xử lý thủ công ở **Cộng ví tự động**.
+3. Trong **Kho hàng**, đặt giá mặc định hoặc giá theo từng sản phẩm, chọn sản phẩm đang bán và đặt đơn demo trong chi tiết sản phẩm. Kho demo hiển thị theo sản phẩm mẫu của H2T, mức tiêu thụ của đối tác và vốn còn khả dụng.
+4. Mở **Đơn hàng** để xem mã demo và mở phiếu bảo hành. Khi hoàn điểm, hệ thống trả lại điểm cho khách và giá vốn cho đối tác. **Doanh thu** phản ánh giá bán, giá vốn và hoàn điểm. **Đơn hàng** và **Khách hàng** có xuất CSV.
+5. **Gói thuê** cho phép thử mua và gia hạn bằng điểm vốn. Yêu cầu thuê thực tế và báo giá dùng `/partner/request`.
+
+Chế độ bot Partner phục vụ hàng mẫu khi đã có gói thuê demo còn hạn và shop được mở bán. Để bật kết nối, đặt `PARTNER_TOKEN_KEY` bằng một khóa Fernet do bạn quản lý và dùng domain HTTPS trong `ADMIN_ORIGIN`. Giữ khóa ổn định qua các lần deploy để giải mã được token đã lưu. `PARTNER_RESERVED_BOT_USERNAME` dành riêng cho bot shop chính. Bot Partner cần là bot Telegram riêng và webhook chuyển tới `/partner/telegram/<id>`.
+
+Ví vốn, ví khách, thuê và đối soát trong Partner hiện chạy bằng điểm thử. Thao tác mô phỏng không gửi yêu cầu tiền tới ngân hàng, Binance hay blockchain. Nguồn hàng demo lấy từ danh mục H2T và phát mã mẫu riêng của Partner.
 
 ## API khách hàng
 

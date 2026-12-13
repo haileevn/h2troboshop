@@ -24,6 +24,7 @@ STATUS = {
 KINDS = {"deposit": "Nạp tiền", "purchase": "Mua hàng", "refund": "Hoàn tiền",
          "referral": "Giới thiệu", "support": "Hỗ trợ", "rent": "Thuê bot"}
 STYLE = Path(__file__).with_name("admin.css")
+PARTNER_STYLE = Path(__file__).with_name("partner.css")
 
 
 def esc(value):
@@ -64,6 +65,8 @@ class Admin:
         self.signing_key = secrets.token_bytes(32)
         self.login_lock = threading.Lock()
         self.attempts = []
+        from partner_views import PartnerWeb
+        self.partner = PartnerWeb(self)
 
     def csrf(self, session):
         return hmac.digest(self.signing_key, session.encode(), "sha256").hex()
@@ -71,7 +74,7 @@ class Admin:
     def page(self, path, title, content, session=None, notice=""):
         nav = ""
         if session:
-            nav = '<aside><a class="brand" href="/"><i>H2</i><span>H2T<strong>ROBOSHOP</strong></span></a><nav>'
+            nav = '<aside><a class="brand" href="/"><i>H₂</i><span>H2T<strong>ROBOSHOP</strong></span></a><nav aria-label="Quản trị">'
             for url, label in TABS.items():
                 nav += link(url, label, "selected" if path == url or url == "/products" and path == "/product" else "")
             nav += '</nav>' + self.form(session, "logout", {}, '<button class="quiet">Đăng xuất</button>') + '</aside>'
@@ -81,7 +84,8 @@ class Admin:
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{esc(title)} · {BRAND}</title><link rel="stylesheet" href="/admin.css"></head>'
             f'<body class="{"layout" if session else "signin"}">{nav}<main>'
-            f'<header><p>{BRAND if not session else "QUẢN TRỊ SHOP"}</p><h1>{esc(title)}</h1></header>'
+            + ('<div class="admin-top"><span>H2T ROBOSHOP / Quản trị</span>' + link("/partner", "Cổng đối tác") + '</div>' if session else '') +
+            f'<header><h1>{esc(title)}</h1></header>'
             f'{flash}{content}</main></body></html>'
         )
 
@@ -100,7 +104,7 @@ class Admin:
     def partner_page(self, notice=""):
         plans = self.shop.query("SELECT * FROM partner_plans WHERE active=1 ORDER BY price,id")
         if not plans:
-            return self.page("/partner", "Cổng đối tác", '<div class="empty">Chưa có gói thuê đang mở. '
+            return self.partner.shell("Gói thuê đối tác", '<div class="empty">Chưa có gói thuê đang mở. '
                              'Gõ /rentbot trong Telegram để trao đổi với shop.</div>', notice=notice)
         cards = []
         for plan in plans:
@@ -111,12 +115,12 @@ class Admin:
         options = "".join(f'<option value="{p["id"]}">{esc(p["name"])}</option>' for p in plans)
         content = ('<div class="metrics">' + "".join(cards) + '</div>'
                    '<p>Gõ /portal trong bot Telegram để nhận mã gửi yêu cầu dùng một lần.</p>'
-                   '<form method="post" action="/partner" class="panel fields">'
+                   '<form method="post" action="/partner/request" class="panel fields">'
                    f'<label>Gói thuê<select name="plan_id" required>{options}</select></label>'
                    + field("Mã gửi yêu cầu", "code", required=True, attrs='maxlength="24" autocomplete="off"')
                    + field("Nhu cầu sử dụng", "details", kind="textarea", required=True, attrs='maxlength="560"')
                    + '<button>Gửi yêu cầu thuê</button></form>')
-        return self.page("/partner", "Cổng đối tác", content, notice=notice)
+        return self.partner.shell("Gói thuê đối tác", content, notice=notice)
 
     def edit_plan(self, session, plan):
         plan_id = plan.get("id", "")
@@ -350,12 +354,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def redirect(self, path, cookie=None, notice=""):
+    def redirect(self, path, cookie=None, notice="", *, partner=False):
         if notice:
             path += ("&" if "?" in path else "?") + urlencode({"notice": notice})
         headers = [("Location", path)]
         if cookie is not None:
-            value = f"h2t_session={cookie}; Path=/; HttpOnly; SameSite=Strict"
+            name, scope = ("h2t_partner", "/partner") if partner else ("h2t_session", "/")
+            value = f"{name}={cookie}; Path={scope}; HttpOnly; SameSite=Strict"
             value += "; Max-Age=28800" if cookie else "; Max-Age=0"
             if self.admin.secure:
                 value += "; Secure"
@@ -373,6 +378,87 @@ class Handler(BaseHTTPRequestHandler):
         if self.admin.shop.one("SELECT 1 FROM sessions WHERE id=? AND expires>?", sid, int(time.time())):
             return sid
         return None
+
+    def partner_session(self):
+        jar = SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+            raw = jar["h2t_partner"].value
+        except (CookieError, KeyError):
+            return None
+        return self.admin.partner.data.session(raw)
+
+    def same_origin(self):
+        expected = self.admin.origin or "http://" + self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        site = self.headers.get("Sec-Fetch-Site")
+        return site != "cross-site" and (origin == expected or origin in (None, "null") and site == "same-origin")
+
+    def partner_route(self, path, params):
+        from partner_views import SECTIONS, url
+        from bot import TelegramError
+
+        portal = self.admin.partner
+        notice = params.get("notice", "")[:500]
+        webhook = re.fullmatch(r"/partner/telegram/(\d{6,16})", path)
+        if webhook and self.command == "POST":
+            bot = portal.data.webhook_identity(positive_id(webhook[1]), self.headers.get("X-Telegram-Bot-Api-Secret-Token"))
+            if not bot:
+                self.json({"ok": False}, 403)
+                return
+            try:
+                portal.data.receive(bot, self.inputs(api=True))
+            except TelegramError:
+                self.json({"ok": False}, 503)
+                return
+            self.json({"ok": True})
+            return
+        if self.command == "POST" and not self.same_origin():
+            self.send("Yêu cầu không hợp lệ.", 403)
+            return
+        if path == "/partner/request" or self.command == "POST" and path == "/partner":
+            if self.command == "POST":
+                data = self.inputs()
+                tid = self.admin.shop.partner_request(data.get("code", ""), positive_id(data.get("plan_id")),
+                                                      data.get("details", ""))
+                self.redirect("/partner/request", notice=f"Đã gửi yêu cầu #{tid}. Shop sẽ phản hồi qua Telegram.")
+            else:
+                self.send(self.admin.partner_page(notice))
+            return
+        session = self.partner_session()
+        if path in ("/partner", "/partner/", "/partner/login"):
+            if self.command == "POST":
+                raw = portal.data.login(self.inputs().get("code", ""))
+                self.redirect(url("overview"), cookie=raw, partner=True)
+            elif session:
+                self.redirect(url("overview"))
+            else:
+                self.send(portal.login(notice))
+            return
+        if not session:
+            self.redirect("/partner/login")
+            return
+        section = path.removeprefix("/partner/")
+        if section == "export" and self.command == "GET":
+            filename, result = portal.export(session["owner"], params)
+            self.send(result, kind="text/csv; charset=utf-8", headers=[("Content-Disposition", f'attachment; filename="{filename}"')])
+            return
+        if section not in SECTIONS:
+            self.send(portal.shell("Không tìm thấy trang", link(url("overview"), "Về tổng quan"), session=session), 404)
+            return
+        if self.command == "POST":
+            data = self.inputs()
+            if not hmac.compare_digest(portal.csrf(session["id"]), data.get("csrf", "")):
+                self.send("Phiên đã thay đổi. Hãy tải lại trang.", 403)
+                return
+            if data.get("action") == "logout":
+                portal.data.logout(session["id"])
+                self.redirect("/partner/login", cookie="", partner=True)
+                return
+            message = portal.post(section, session["owner"], data)
+            self.redirect(url(section), notice=message)
+        else:
+            self.send(portal.get(section, params, session, notice))
 
     def login(self, data):
         now = int(time.time())
@@ -467,24 +553,18 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and path == "/admin.css":
                 self.send(STYLE.read_text(), kind="text/css; charset=utf-8")
                 return
-            if self.command == "GET" and path == "/partner":
-                self.send(self.admin.partner_page(params.get("notice", "")[:500]))
+            if self.command == "GET" and path == "/partner.css":
+                self.send(PARTNER_STYLE.read_text(), kind="text/css; charset=utf-8")
+                return
+            if path == "/partner" or path.startswith("/partner/"):
+                self.partner_route(path, params)
                 return
             if self.command == "POST":
-                expected_origin = self.admin.origin or "http://" + self.headers.get("Host", "")
-                origin = self.headers.get("Origin")
-                site = self.headers.get("Sec-Fetch-Site")
-                if origin != expected_origin and not (origin in (None, "null") and site == "same-origin") or site == "cross-site":
+                if not self.same_origin():
                     self.send("Yêu cầu không hợp lệ.", 403)
                     return
                 if path == "/login":
                     self.login(self.inputs())
-                    return
-                if path == "/partner":
-                    data = self.inputs()
-                    tid = self.admin.shop.partner_request(data.get("code", ""), positive_id(data.get("plan_id")),
-                                                          data.get("details", ""))
-                    self.redirect("/partner", notice=f"Đã gửi yêu cầu #{tid}. Shop sẽ phản hồi qua Telegram.")
                     return
             sid = self.session()
             if not sid:
@@ -514,8 +594,18 @@ class Handler(BaseHTTPRequestHandler):
             message = str(error) if isinstance(error, ShopError) else "Yêu cầu không hợp lệ."
             if api:
                 self.json({"error": message}, 400)
-            elif path == "/partner":
+            elif path == "/partner/request" or self.command == "POST" and path == "/partner":
                 self.send(self.admin.partner_page(message), 400)
+            elif path == "/partner" or path.startswith("/partner/"):
+                session = self.partner_session()
+                portal = self.admin.partner
+                if path.startswith("/partner/telegram/"):
+                    self.json({"ok": False}, 400)
+                elif session:
+                    safe_path = path if re.fullmatch(r"/partner/[a-z-]+", path) else "/partner/overview"
+                    self.send(portal.shell("Không thể xử lý", link(safe_path, "Quay lại"), session=session, notice=message), 400)
+                else:
+                    self.send(portal.login(message), 400)
             else:
                 self.send(self.admin.page("/", "Không thể xử lý yêu cầu",
                                           link("/", "Về tổng quan"), sid, message), 400)

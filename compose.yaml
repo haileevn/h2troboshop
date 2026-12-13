@@ -14,6 +14,8 @@ services:
       SECURE_COOKIE: "1"
       ADMIN_ORIGIN: https://roboshop.h2t.dev
       REFERRAL_REWARD: ${REFERRAL_REWARD:-0}
+      PARTNER_TOKEN_KEY: ${PARTNER_TOKEN_KEY:-}
+      PARTNER_RESERVED_BOT_USERNAME: ${PARTNER_RESERVED_BOT_USERNAME:-H2TRoboShopBot}
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8787/healthz', timeout=3).close()"]
       interval: 15s
