@@ -240,10 +240,12 @@ class Chat:
             if not self.bot.partner_url:
                 raise ShopError("Chưa cấu hình cổng đối tác.")
             code = self.shop.partner_code(self.uid)
-            self.send(self.tr(f"Mã đăng nhập Partner dùng một lần trong 10 phút:\n{code}",
-                              f"Single-use Partner login code, valid for 10 minutes:\n{code}"),
-                      [[{"text": self.tr("Mở cổng đối tác", "Open partner portal"),
-                         "url": self.bot.partner_url + "/partner"}]], private=True)
+            login_url = f"{self.bot.partner_url}/partner/login?from=telegram#code={code}"
+            self.send(self.tr("Bấm Đăng nhập cổng đối tác rồi xác nhận trên web. Mã dùng một lần trong 10 phút.",
+                              "Open Partner sign-in and confirm on the website. The code works once within 10 minutes."),
+                      [[{"text": self.tr("Đăng nhập cổng đối tác", "Sign in to Partner"), "url": login_url}],
+                       [{"text": self.tr("Sao chép mã đăng nhập", "Copy sign-in code"), "copy_text": {"text": code}}]],
+                      private=True)
         elif cmd == "demo":
             created = self.shop.claim_demo(self.uid)
             message = self.tr(f"Đã nạp {payment_units(DEMO_CREDIT, True)}.", "Added 200,000 demo points.") if created else self.tr(

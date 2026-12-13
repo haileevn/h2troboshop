@@ -41,7 +41,7 @@ Telegram yêu cầu [Telegram Stars](https://core.telegram.org/bots/payments-sta
 
 ## Cổng đối tác
 
-Mở `/partner` rồi lấy mã đăng nhập dùng một lần từ `/portal` trên Telegram. Tài khoản đối tác có phiên đăng nhập riêng và dữ liệu theo Telegram ID. Trang quản trị chính dùng mật khẩu riêng như trước.
+Gõ `/portal` trên Telegram, bấm **Đăng nhập cổng đối tác** và xác nhận trên web. Nút **Sao chép mã đăng nhập** dùng để dán vào `/partner/login` nếu mở portal bằng trình duyệt khác. Mã chỉ dùng một lần trong 10 phút. Tài khoản đối tác có phiên đăng nhập riêng và dữ liệu theo Telegram ID. Trang quản trị chính dùng mật khẩu riêng như trước.
 
 1. Trong **Thông tin shop**, lưu tên, điều khoản và xác nhận mở bán thử.
 2. Trong **Ví vốn**, nạp điểm thử. Trong **Thanh toán**, bật ví khách demo và mô phỏng một lệnh nạp. Nhập hai số khác nhau để thử xử lý thủ công ở **Cộng ví tự động**.

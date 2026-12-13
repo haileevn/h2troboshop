@@ -25,6 +25,7 @@ KINDS = {"deposit": "Nạp tiền", "purchase": "Mua hàng", "refund": "Hoàn ti
          "referral": "Giới thiệu", "support": "Hỗ trợ", "rent": "Thuê bot"}
 STYLE = Path(__file__).with_name("admin.css")
 PARTNER_STYLE = Path(__file__).with_name("partner.css")
+PARTNER_LOGIN_SCRIPT = Path(__file__).with_name("partner-login.js")
 
 
 def esc(value):
@@ -340,13 +341,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, _format, *_args):
         return
 
-    def send(self, content, status=200, kind="text/html; charset=utf-8", headers=()):
+    def send(self, content, status=200, kind="text/html; charset=utf-8", headers=(), *, login_script=False):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        policy = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        if login_script:
+            policy += "; script-src 'self'"
+        self.send_header("Content-Security-Policy", policy)
         body = content.encode("utf-8")
         self.send_header("Content-Length", str(len(body)))
         for key, value in headers:
@@ -360,7 +364,8 @@ class Handler(BaseHTTPRequestHandler):
         headers = [("Location", path)]
         if cookie is not None:
             name, scope = ("h2t_partner", "/partner") if partner else ("h2t_session", "/")
-            value = f"{name}={cookie}; Path={scope}; HttpOnly; SameSite=Strict"
+            same_site = "Lax" if partner else "Strict"
+            value = f"{name}={cookie}; Path={scope}; HttpOnly; SameSite={same_site}"
             value += "; Max-Age=28800" if cookie else "; Max-Age=0"
             if self.admin.secure:
                 value += "; Secure"
@@ -388,6 +393,39 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return self.admin.partner.data.session(raw)
 
+    def partner_login_cookie(self):
+        return "__Host-h2t_partner_login" if self.admin.secure else "h2t_partner_login"
+
+    def partner_login_nonce(self):
+        jar = SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+            raw = jar[self.partner_login_cookie()].value
+        except (CookieError, KeyError):
+            return ""
+        return raw if re.fullmatch(r"[A-Za-z0-9_-]{32}", raw) else ""
+
+    def partner_login_page(self, notice="", status=200):
+        nonce = self.partner_login_nonce() or secrets.token_urlsafe(24)
+        cookie = f"{self.partner_login_cookie()}={nonce}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600"
+        if self.admin.secure:
+            cookie += "; Secure"
+        csrf = self.admin.csrf("partner-login:" + nonce)
+        self.send(self.admin.partner.login(csrf, notice), status, headers=[("Set-Cookie", cookie)], login_script=True)
+
+    def partner_sign_in(self):
+        data = self.inputs()
+        nonce = self.partner_login_nonce()
+        supplied = data.get("csrf", "")
+        origin = self.headers.get("Origin")
+        expected = self.admin.origin or "http://" + self.headers.get("Host", "")
+        if (self.headers.get("Sec-Fetch-Site") == "cross-site" or origin not in (None, "null", expected)
+                or not nonce or not hmac.compare_digest(self.admin.csrf("partner-login:" + nonce).encode(), supplied.encode())):
+            self.partner_login_page("Phiên xác nhận đã hết hạn. Mở lại nút đăng nhập trong tin nhắn /portal mới.", 403)
+            return
+        raw = self.admin.partner.data.login(data.get("code", "").strip())
+        self.redirect("/partner/overview", cookie=raw, partner=True)
+
     def same_origin(self):
         expected = self.admin.origin or "http://" + self.headers.get("Host", "")
         origin = self.headers.get("Origin")
@@ -413,6 +451,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.json({"ok": True})
             return
+        if path == "/partner/login" and self.command == "POST":
+            self.partner_sign_in()
+            return
         if self.command == "POST" and not self.same_origin():
             self.send("Yêu cầu không hợp lệ.", 403)
             return
@@ -427,13 +468,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         session = self.partner_session()
         if path in ("/partner", "/partner/", "/partner/login"):
-            if self.command == "POST":
-                raw = portal.data.login(self.inputs().get("code", ""))
-                self.redirect(url("overview"), cookie=raw, partner=True)
-            elif session:
+            if session and not (path == "/partner/login" and params.get("from") == "telegram"):
                 self.redirect(url("overview"))
             else:
-                self.send(portal.login(notice))
+                self.partner_login_page(notice)
             return
         if not session:
             self.redirect("/partner/login")
@@ -556,6 +594,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and path == "/partner.css":
                 self.send(PARTNER_STYLE.read_text(), kind="text/css; charset=utf-8")
                 return
+            if self.command == "GET" and path == "/partner-login.js":
+                self.send(PARTNER_LOGIN_SCRIPT.read_text(), kind="text/javascript; charset=utf-8")
+                return
             if path == "/partner" or path.startswith("/partner/"):
                 self.partner_route(path, params)
                 return
@@ -601,11 +642,11 @@ class Handler(BaseHTTPRequestHandler):
                 portal = self.admin.partner
                 if path.startswith("/partner/telegram/"):
                     self.json({"ok": False}, 400)
-                elif session:
+                elif session and path != "/partner/login":
                     safe_path = path if re.fullmatch(r"/partner/[a-z-]+", path) else "/partner/overview"
                     self.send(portal.shell("Không thể xử lý", link(safe_path, "Quay lại"), session=session, notice=message), 400)
                 else:
-                    self.send(portal.login(message), 400)
+                    self.partner_login_page(message, 400)
             else:
                 self.send(self.admin.page("/", "Không thể xử lý yêu cầu",
                                           link("/", "Về tổng quan"), sid, message), 400)

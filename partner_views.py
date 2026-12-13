@@ -103,18 +103,21 @@ class PartnerWeb:
         inputs = "".join(f'<input type="hidden" name="{esc(k)}" value="{esc(v)}">' for k, v in fields.items())
         return f'<form class="{esc(css)}" method="post" action="{url(section)}">{inputs}{body}</form>'
 
-    def login(self, notice=""):
+    def login(self, csrf, notice=""):
         body = ('<p>Lấy mã đăng nhập một lần bằng lệnh <strong>/portal</strong> trong bot H2T ROBOSHOP.</p>'
-                '<form class="fields panel" method="post" action="/partner/login">'
-                + field("Mã đăng nhập", "code", required=True, attrs='maxlength="24" autocomplete="off"')
+                '<form class="fields panel" id="partner-login" method="post" action="/partner/login">'
+                f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+                + field("Mã đăng nhập", "code", kind="password", required=True,
+                        attrs='maxlength="24" autocomplete="one-time-code" autocapitalize="none" spellcheck="false"')
+                + '<p id="partner-login-ready" role="status" hidden>Mã từ Telegram đã được điền.</p>'
                 + button("Vào không gian đối tác") + '</form>'
                 '<div class="signin-actions">'
                 + link("https://t.me/H2TRoboShopBot", "Mở bot Telegram", "button secondary")
                 + link("/partner/request", "Xem gói thuê công khai", "button secondary")
                 + '</div>')
-        return self.shell("Đăng nhập đối tác", body, notice=notice)
+        return self.shell("Đăng nhập đối tác", body, notice=notice, login_script=True)
 
-    def shell(self, title, body, *, section="", session=None, notice=""):
+    def shell(self, title, body, *, section="", session=None, notice="", login_script=False):
         nav = top = ""
         lang = "vi"
         if session:
@@ -133,9 +136,10 @@ class PartnerWeb:
             top = ('<div class="topbar"><span class="context">H2T / ' + esc(user) + '</span>'
                    + link(url("wallet"), points(account["capital"]), "balance") + '</div>')
         flash = f'<p class="notice" role="status">{esc(notice)}</p>' if notice else ""
+        script = '<script src="/partner-login.js" defer></script>' if login_script else ''
         return ('<!doctype html><html lang="' + lang + '"><head><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width,initial-scale=1">'
-                f'<title>{esc(title)} · H2T Partner</title><link rel="stylesheet" href="/partner.css"></head>'
+                f'<title>{esc(title)} · H2T Partner</title><link rel="stylesheet" href="/partner.css">{script}</head>'
                 f'<body class="{"p-layout" if session else "p-login"}">{nav}<main>{top}'
                 f'<header class="heading"><h1>{esc(title)}</h1></header>{flash}{body}</main></body></html>')
 

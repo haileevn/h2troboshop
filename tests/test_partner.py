@@ -4,12 +4,14 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from bot import Bot, Chat
 from partner import Partner, TEST_CUSTOMER
 from partner_views import SECTIONS
 from shop import Shop, ShopError
-from web import Admin
+from web import Admin, Handler
 
 
 class PartnerTest(unittest.TestCase):
@@ -80,6 +82,39 @@ class PartnerTest(unittest.TestCase):
         self.assertEqual(self.partner.rental(100, self.plan, "rental:once:1"), first)
         self.assertEqual(self.partner.rental(100, self.plan, "rental:once:2"), first + 30 * 86400)
         self.assertIsNone(self.shop.one("SELECT * FROM reseller_rentals WHERE owner=?", self.other["owner"]))
+
+    def test_telegram_link_confirmation_accepts_webview_without_origin(self):
+        calls = []
+        api = SimpleNamespace(call=lambda method, payload: calls.append((method, payload)))
+        bot = Bot(self.shop, api)
+        bot.partner_url = "https://roboshop.h2t.dev"
+        user = self.shop.one("SELECT * FROM users WHERE id=100")
+        Chat(bot, user, "test-partner-link").command("portal")
+        message = calls[-1][1]
+        buttons = message["reply_markup"]["inline_keyboard"]
+        code = buttons[1][0]["copy_text"]["text"]
+        self.assertTrue(message["protect_content"])
+        self.assertNotIn(code, message["text"])
+        self.assertEqual(buttons[0][0]["url"], f"https://roboshop.h2t.dev/partner/login?from=telegram#code={code}")
+
+        handler = object.__new__(Handler)
+        handler.server = SimpleNamespace(admin=self.view.admin)
+        nonce = "n" * 32
+        handler.headers = {"Cookie": f"{handler.partner_login_cookie()}={nonce}"}
+        handler.inputs = lambda: {"code": code, "csrf": self.view.admin.csrf("partner-login:" + nonce)}
+        handler.partner_login_page = lambda message, status: calls.append(("error", status))
+        handler.redirect = lambda route, **params: calls.append((route, params))
+
+        handler.headers["Origin"] = "https://unrelated.example"
+        handler.partner_sign_in()
+        self.assertEqual(calls[-1], ("error", 403))
+        del handler.headers["Origin"]
+        handler.partner_sign_in()
+        destination, redirect = calls[-1]
+        self.assertEqual(destination, "/partner/overview")
+        self.assertEqual(self.partner.session(redirect["cookie"])["owner"], 100)
+        with self.assertRaises(ShopError):
+            handler.partner_sign_in()
 
     @unittest.skipUnless(importlib.util.find_spec("cryptography"), "Cần cryptography cho kiểm thử webhook")
     def test_telegram_webhook_secret_encryption_and_catalog(self):
