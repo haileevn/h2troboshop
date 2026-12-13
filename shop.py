@@ -1,0 +1,473 @@
+import hashlib
+import os
+import secrets
+import sqlite3
+import unicodedata
+from contextlib import contextmanager
+from pathlib import Path
+
+BRAND = "H2T ROBOSHOP"
+MAX_MONEY = 1_000_000_000
+MAX_QUANTITY = 100
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, username TEXT NOT NULL,
+    balance INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0),
+    blocked INTEGER NOT NULL DEFAULT 0, language TEXT,
+    referrer INTEGER REFERENCES users(id), state TEXT NOT NULL DEFAULT '',
+    api_hash TEXT UNIQUE, cart_revision INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS products (
+    id INTEGER PRIMARY KEY, category TEXT NOT NULL, name TEXT NOT NULL,
+    description TEXT NOT NULL, price INTEGER NOT NULL CHECK (price > 0),
+    active INTEGER NOT NULL, tiers TEXT NOT NULL, search TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+    total INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'done',
+    request_key TEXT NOT NULL, input TEXT NOT NULL,
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, request_key)
+);
+CREATE TABLE IF NOT EXISTS order_lines (
+    order_id INTEGER NOT NULL REFERENCES orders(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    name TEXT NOT NULL, price INTEGER NOT NULL, quantity INTEGER NOT NULL,
+    PRIMARY KEY(order_id, product_id)
+);
+CREATE TABLE IF NOT EXISTS stock (
+    id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id),
+    code TEXT NOT NULL, order_id INTEGER REFERENCES orders(id),
+    UNIQUE(product_id, code)
+);
+CREATE INDEX IF NOT EXISTS stock_available ON stock(product_id, order_id);
+CREATE TABLE IF NOT EXISTS cart (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    product_id INTEGER NOT NULL REFERENCES products(id), quantity INTEGER NOT NULL,
+    PRIMARY KEY(user_id, product_id)
+);
+CREATE TABLE IF NOT EXISTS deposits (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+    amount INTEGER NOT NULL, memo TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'pending', bank_ref TEXT UNIQUE,
+    note TEXT NOT NULL DEFAULT '', request_key TEXT NOT NULL,
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, request_key)
+);
+CREATE TABLE IF NOT EXISTS ledger (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+    amount INTEGER NOT NULL, balance INTEGER NOT NULL, kind TEXT NOT NULL,
+    reference INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, kind, reference)
+);
+CREATE TABLE IF NOT EXISTS tickets (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+    kind TEXT NOT NULL, order_id INTEGER REFERENCES orders(id),
+    details TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+    note TEXT NOT NULL DEFAULT '', created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS open_refund ON tickets(order_id)
+    WHERE kind = 'refund' AND status = 'pending';
+CREATE TABLE IF NOT EXISTS referral_rewards (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+    message TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS subscriptions (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    PRIMARY KEY(user_id, product_id)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, expires INTEGER NOT NULL
+);
+"""
+
+
+class ShopError(ValueError):
+    pass
+
+
+def integer(value, lower, upper):
+    if type(value) not in (int, str) or isinstance(value, str) and (
+        not value.isascii() or not value.isdecimal() or len(value) > 16
+    ):
+        raise ShopError("Vui lòng nhập số nguyên hợp lệ.")
+    result = int(value)
+    if not lower <= result <= upper:
+        raise ShopError(f"Giá trị phải nằm trong khoảng {lower:,} – {upper:,}.")
+    return result
+
+
+def positive_id(value):
+    return integer(value, 1, 9_000_000_000_000_000)
+
+
+def money(amount):
+    return f"{amount:,} ₫".replace(",", ".")
+
+
+def normalize(value):
+    value = unicodedata.normalize("NFD", value.casefold().replace("đ", "d"))
+    return "".join(ch for ch in value if not unicodedata.combining(ch))
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def load_env():
+    path = Path(".env")
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip().isidentifier():
+                os.environ.setdefault(key.strip(), value.strip())
+
+
+def tier_pairs(value):
+    return [tuple(map(int, item.split(":"))) for item in value.split()]
+
+
+def unit_price(product, quantity):
+    return next(
+        (price for minimum, price in reversed(tier_pairs(product["tiers"])) if quantity >= minimum),
+        product["price"],
+    )
+
+
+class Shop:
+    def __init__(self, filename):
+        self.filename = Path(filename)
+        self.filename.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.filename.touch(mode=0o600, exist_ok=True)
+        with self.connect() as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.executescript(SCHEMA)
+        self.min_deposit = integer(os.getenv("MIN_DEPOSIT", "10000"), 1, MAX_MONEY)
+        self.referral_reward = integer(os.getenv("REFERRAL_REWARD", "0"), 0, MAX_MONEY)
+
+    @contextmanager
+    def connect(self, write=False):
+        db = sqlite3.connect(self.filename, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def query(self, sql, *params):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(sql, params)]
+
+    def one(self, sql, *params):
+        return next(iter(self.query(sql, *params)), None)
+
+    def user(self, telegram, referral=None):
+        uid = positive_id(telegram["id"])
+        name = " ".join(filter(None, (telegram.get("first_name"), telegram.get("last_name"))))
+        with self.connect(write=True) as db:
+            referrer = db.execute("SELECT id FROM users WHERE id=? AND id<>? AND blocked=0",
+                                  (referral, uid)).fetchone()
+            db.execute("""INSERT INTO users(id,name,username,referrer) VALUES(?,?,?,?)
+                          ON CONFLICT(id) DO UPDATE SET name=excluded.name, username=excluded.username""",
+                       (uid, name[:180], telegram.get("username", "")[:80],
+                        referrer["id"] if referrer else None))
+            return dict(self.require_user(db, uid, check=False))
+
+    @staticmethod
+    def require_user(db, uid, check=True):
+        row = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        if not row or check and row["blocked"]:
+            raise ShopError("Tài khoản không khả dụng.")
+        return row
+
+    def preferences(self, uid, *, state=None, language=None):
+        with self.connect(write=True) as db:
+            if state is not None:
+                db.execute("UPDATE users SET state=? WHERE id=?", (state, uid))
+            if language is not None:
+                db.execute("UPDATE users SET language=? WHERE id=?", (language, uid))
+
+    def products(self, *, category=None, search=None, active=True, limit=100, offset=0):
+        pattern = "%" + normalize(search or "").replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        return self.query("""SELECT p.*, (SELECT count(*) FROM stock s
+                          WHERE s.product_id=p.id AND s.order_id IS NULL) AS available
+                          FROM products p WHERE (?=0 OR p.active=1) AND (? IS NULL OR p.category=?)
+                          AND p.search LIKE ? ESCAPE '!'
+                          ORDER BY p.category,p.name,p.id LIMIT ? OFFSET ?""",
+                          int(active), category, category, pattern, limit, offset)
+
+    def product(self, pid):
+        return self.one("""SELECT p.*, (SELECT count(*) FROM stock s WHERE
+                        s.product_id=p.id AND s.order_id IS NULL) AS available
+                        FROM products p WHERE p.id=?""", pid)
+
+    def save_product(self, data):
+        name, category, description = (str(data.get(k, "")).strip() for k in ("name", "category", "description"))
+        if not 1 <= len(name) <= 120 or not 1 <= len(category) <= 60 or len(description) > 1200:
+            raise ShopError("Kiểm tra tên, danh mục và mô tả sản phẩm.")
+        price = integer(data.get("price"), 1, MAX_MONEY)
+        tiers = str(data.get("tiers", "")).split()
+        previous = (1, price + 1)
+        for entry in tiers:
+            minimum, sep, discount = entry.partition(":")
+            if not sep:
+                raise ShopError("Bậc giá dùng dạng số lượng:đơn giá.")
+            pair = (integer(minimum, previous[0] + 1, MAX_QUANTITY),
+                    integer(discount, 1, previous[1] - 1))
+            previous = pair
+        normalized_tiers = " ".join(f"{int(a)}:{int(b)}" for a, b in (x.split(":") for x in tiers))
+        values = (category, name, description, price, int(data.get("active") == "1"),
+                  normalized_tiers, normalize(" ".join((name, category, description))))
+        with self.connect(write=True) as db:
+            if data.get("id"):
+                pid = positive_id(data["id"])
+                cursor = db.execute("""UPDATE products SET category=?,name=?,description=?,price=?,
+                                       active=?,tiers=?,search=? WHERE id=?""", (*values, pid))
+                if cursor.rowcount != 1:
+                    raise ShopError("Sản phẩm không tồn tại.")
+                return pid
+            return db.execute("""INSERT INTO products(category,name,description,price,active,tiers,search)
+                                  VALUES(?,?,?,?,?,?,?)""", values).lastrowid
+
+    def import_stock(self, pid, codes):
+        lines = list(dict.fromkeys(line.strip() for line in codes.splitlines() if line.strip()))
+        if not lines or len(lines) > 500 or any(len(line) > 1000 for line in lines):
+            raise ShopError("Nhập từ 1–500 dòng, mỗi dòng tối đa 1.000 ký tự.")
+        with self.connect(write=True) as db:
+            product = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+            if not product:
+                raise ShopError("Sản phẩm không tồn tại.")
+            before = db.total_changes
+            db.executemany("INSERT OR IGNORE INTO stock(product_id,code) VALUES(?,?)",
+                           ((pid, line) for line in lines))
+            count = db.total_changes - before
+            if count and product["active"]:
+                db.execute("""INSERT INTO notifications(user_id,message)
+                              SELECT u.id, ? FROM subscriptions s JOIN users u ON u.id=s.user_id
+                              WHERE s.product_id=? AND u.blocked=0""",
+                           (f"📦 {product['name']} vừa được nhập thêm {count} vật phẩm. /item {pid}", pid))
+            return count
+
+    def subscribe(self, uid, pid, enabled):
+        with self.connect(write=True) as db:
+            self.require_user(db, uid)
+            if not db.execute("SELECT 1 FROM products WHERE id=? AND active=1", (pid,)).fetchone():
+                raise ShopError("Sản phẩm không tồn tại.")
+            if enabled:
+                db.execute("INSERT OR IGNORE INTO subscriptions VALUES(?,?)", (uid, pid))
+            else:
+                db.execute("DELETE FROM subscriptions WHERE user_id=? AND product_id=?", (uid, pid))
+
+    def cart_set(self, uid, pid, quantity):
+        quantity = integer(quantity, 0, MAX_QUANTITY)
+        with self.connect(write=True) as db:
+            self.require_user(db, uid)
+            db.execute("UPDATE users SET cart_revision=cart_revision+1 WHERE id=?", (uid,))
+            if not quantity:
+                db.execute("DELETE FROM cart WHERE user_id=? AND product_id=?", (uid, pid))
+                return
+            if not db.execute("SELECT 1 FROM products WHERE id=? AND active=1", (pid,)).fetchone():
+                raise ShopError("Sản phẩm đã ngừng bán.")
+            db.execute("""INSERT INTO cart VALUES(?,?,?)
+                          ON CONFLICT(user_id,product_id) DO UPDATE SET quantity=excluded.quantity""",
+                       (uid, pid, quantity))
+
+    @staticmethod
+    def cart_items(db, uid):
+        return [(row["product_id"], row["quantity"]) for row in
+                db.execute("SELECT * FROM cart WHERE user_id=? ORDER BY product_id", (uid,))]
+
+    @staticmethod
+    def quote(db, items, revision=0):
+        rows = []
+        for pid, quantity in items:
+            product = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+            available = db.execute("SELECT count(*) FROM stock WHERE product_id=? AND order_id IS NULL",
+                                   (pid,)).fetchone()[0]
+            rows.append(dict(id=pid, name=product["name"], active=product["active"],
+                             qty=quantity, available=available, price=unit_price(product, quantity)))
+        signature = digest(repr((revision, [(r["id"], r["qty"], r["price"]) for r in rows])))[:20]
+        return rows, sum(r["qty"] * r["price"] for r in rows), signature
+
+    def cart(self, uid):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            revision = self.require_user(db, uid)["cart_revision"]
+            return self.quote(db, self.cart_items(db, uid), revision)
+
+    @staticmethod
+    def ledger(db, uid, amount, kind, reference, note=""):
+        current = db.execute("SELECT balance FROM users WHERE id=?", (uid,)).fetchone()["balance"]
+        balance = current + amount
+        if balance < 0:
+            raise ShopError("Số dư không đủ. Hãy nạp thêm tiền vào ví.")
+        db.execute("UPDATE users SET balance=? WHERE id=?", (balance, uid))
+        db.execute("INSERT INTO ledger(user_id,amount,balance,kind,reference,note) VALUES(?,?,?,?,?,?)",
+                   (uid, amount, balance, kind, reference, note))
+
+    @staticmethod
+    def notify(db, uid, message):
+        db.execute("INSERT INTO notifications(user_id,message) VALUES(?,?)", (uid, message))
+
+    def purchase(self, uid, request_key, *, signature=None, items=None, maximum=None):
+        request_input = signature if items is None else repr((items, maximum))
+        with self.connect(write=True) as db:
+            user = self.require_user(db, uid)
+            old = db.execute("SELECT id,input FROM orders WHERE user_id=? AND request_key=?",
+                             (uid, request_key)).fetchone()
+            if old:
+                if old["input"] != request_input:
+                    raise ShopError("Mã yêu cầu đã được dùng cho nội dung khác.")
+                return old["id"]
+            use_cart = items is None
+            if use_cart:
+                items = self.cart_items(db, uid)
+            if not items:
+                raise ShopError("Giỏ hàng đang trống.")
+            if len(items) > 30:
+                raise ShopError("Mỗi đơn tối đa 30 loại vật phẩm.")
+            for pid, quantity in items:
+                positive_id(pid)
+                integer(quantity, 1, MAX_QUANTITY)
+                if not db.execute("SELECT 1 FROM products WHERE id=?", (pid,)).fetchone():
+                    raise ShopError("Sản phẩm không tồn tại.")
+            rows, total, current_signature = self.quote(db, items, user["cart_revision"])
+            if use_cart and current_signature != signature:
+                raise ShopError("Giỏ hàng hoặc giá đã thay đổi. Hãy mở lại giỏ hàng.")
+            if maximum is not None and total > maximum:
+                raise ShopError("Tổng tiền vượt mức đã xác nhận.")
+            for row in rows:
+                if not row["active"] or row["qty"] > row["available"]:
+                    raise ShopError(f'{row["name"]} đã ngừng bán hoặc không đủ hàng.')
+            oid = db.execute("INSERT INTO orders(user_id,total,request_key,input) VALUES(?,?,?,?)",
+                             (uid, total, request_key, request_input)).lastrowid
+            self.ledger(db, uid, -total, "purchase", oid)
+            for row in rows:
+                db.execute("INSERT INTO order_lines VALUES(?,?,?,?,?)",
+                           (oid, row["id"], row["name"], row["price"], row["qty"]))
+                db.execute("""UPDATE stock SET order_id=? WHERE id IN
+                              (SELECT id FROM stock WHERE product_id=? AND order_id IS NULL
+                               ORDER BY id LIMIT ?)""", (oid, row["id"], row["qty"]))
+            if use_cart:
+                db.execute("DELETE FROM cart WHERE user_id=?", (uid,))
+                db.execute("UPDATE users SET cart_revision=cart_revision+1 WHERE id=?", (uid,))
+            return oid
+
+    def order(self, uid, oid):
+        order = self.one("SELECT * FROM orders WHERE user_id=? AND id=?", uid, oid)
+        if not order:
+            raise ShopError("Không tìm thấy đơn hàng của bạn.")
+        order["lines"] = self.query("SELECT * FROM order_lines WHERE order_id=?", oid)
+        if order["status"] == "done":
+            for line in order["lines"]:
+                line["codes"] = [row["code"] for row in self.query(
+                    "SELECT code FROM stock WHERE order_id=? AND product_id=? ORDER BY id",
+                    oid, line["product_id"])]
+        return order
+
+    def deposit(self, uid, amount, request_key):
+        amount = integer(amount, self.min_deposit, MAX_MONEY)
+        with self.connect(write=True) as db:
+            self.require_user(db, uid)
+            row = db.execute("SELECT * FROM deposits WHERE user_id=? AND request_key=?",
+                             (uid, request_key)).fetchone()
+            if row:
+                return dict(row)
+            pending = db.execute("SELECT count(*) FROM deposits WHERE user_id=? AND status='pending'",
+                                 (uid,)).fetchone()[0]
+            if pending >= 10:
+                raise ShopError("Bạn có 10 yêu cầu đang chờ. Hãy hủy yêu cầu không sử dụng trong Ví.")
+            memo = "H2T" + secrets.token_hex(6).upper()
+            did = db.execute("INSERT INTO deposits(user_id,amount,memo,request_key) VALUES(?,?,?,?)",
+                             (uid, amount, memo, request_key)).lastrowid
+            return dict(db.execute("SELECT * FROM deposits WHERE id=?", (did,)).fetchone())
+
+    def cancel_deposit(self, uid, did):
+        with self.connect(write=True) as db:
+            self.require_user(db, uid)
+            if not db.execute("""UPDATE deposits SET status='cancelled'
+                                 WHERE id=? AND user_id=? AND status='pending'""", (did, uid)).rowcount:
+                raise ShopError("Yêu cầu đã được xử lý hoặc không tồn tại.")
+
+    def review_deposit(self, did, approve, bank_ref, note):
+        bank_ref, note = bank_ref.strip().upper(), note.strip()[:500]
+        if approve and not 3 <= len(bank_ref) <= 100:
+            raise ShopError("Cần nhập mã giao dịch trên sao kê ngân hàng.")
+        with self.connect(write=True) as db:
+            row = db.execute("SELECT * FROM deposits WHERE id=?", (did,)).fetchone()
+            if not row or row["status"] != "pending":
+                raise ShopError("Yêu cầu nạp đã được xử lý hoặc không tồn tại.")
+            if approve and db.execute("SELECT 1 FROM deposits WHERE bank_ref=?", (bank_ref,)).fetchone():
+                raise ShopError("Mã giao dịch ngân hàng đã được dùng.")
+            uid = row["user_id"]
+            db.execute("UPDATE deposits SET status=?,bank_ref=?,note=? WHERE id=?",
+                       ("approved" if approve else "rejected", bank_ref if approve else None, note, did))
+            if approve:
+                self.ledger(db, uid, row["amount"], "deposit", did, bank_ref)
+                referrer = db.execute("SELECT referrer FROM users WHERE id=?", (uid,)).fetchone()[0]
+                if referrer and self.referral_reward and db.execute(
+                    "INSERT OR IGNORE INTO referral_rewards VALUES(?)", (uid,)
+                ).rowcount:
+                    self.ledger(db, referrer, self.referral_reward, "referral", uid)
+                    self.notify(db, referrer, f"🎁 Thưởng giới thiệu {money(self.referral_reward)}.")
+            status = "đã được duyệt" if approve else "đã bị từ chối"
+            self.notify(db, uid, f'Yêu cầu nạp {row["memo"]} ({money(row["amount"])}) {status}.\n{note}'.strip())
+
+    def ticket(self, uid, kind, details, oid=None):
+        details = details.strip()
+        if not 1 <= len(details) <= 800:
+            raise ShopError("Nội dung cần từ 1–800 ký tự.")
+        with self.connect(write=True) as db:
+            self.require_user(db, uid)
+            if kind == "refund":
+                order = db.execute("SELECT * FROM orders WHERE user_id=? AND id=?", (uid, oid)).fetchone()
+                if not order or order["status"] != "done":
+                    raise ShopError("Đơn này không thể gửi yêu cầu hoàn tiền.")
+                if db.execute("SELECT 1 FROM tickets WHERE order_id=? AND status='pending'", (oid,)).fetchone():
+                    raise ShopError("Đơn này đã có yêu cầu hoàn tiền đang chờ.")
+            return db.execute("INSERT INTO tickets(user_id,kind,order_id,details) VALUES(?,?,?,?)",
+                              (uid, kind, oid, details)).lastrowid
+
+    def review_ticket(self, tid, approve, note):
+        note = note.strip()[:500]
+        with self.connect(write=True) as db:
+            row = db.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone()
+            if not row or row["status"] != "pending":
+                raise ShopError("Yêu cầu đã được xử lý hoặc không tồn tại.")
+            uid = row["user_id"]
+            if row["kind"] == "refund" and approve:
+                oid = row["order_id"]
+                order = db.execute("SELECT * FROM orders WHERE id=? AND status='done'", (oid,)).fetchone()
+                if not order:
+                    raise ShopError("Đơn đã được hoàn tiền.")
+                db.execute("UPDATE orders SET status='refunded' WHERE id=?", (oid,))
+                self.ledger(db, uid, order["total"], "refund", oid, note)
+            status = "đã được duyệt" if approve else "đã bị từ chối"
+            db.execute("UPDATE tickets SET status=?,note=? WHERE id=?",
+                       ("approved" if approve else "rejected", note, tid))
+            self.notify(db, uid, f"Yêu cầu #{tid} {status}.\n{note}".strip())
+
+    def api_key(self, uid, enabled):
+        key = "h2t_" + secrets.token_urlsafe(32) if enabled else None
+        with self.connect(write=True) as db:
+            self.require_user(db, uid)
+            db.execute("UPDATE users SET api_hash=? WHERE id=?", (digest(key) if key else None, uid))
+        return key
+
+    def set_block(self, uid, blocked):
+        with self.connect(write=True) as db:
+            self.require_user(db, uid, check=False)
+            db.execute("UPDATE users SET blocked=? WHERE id=?", (blocked, uid))

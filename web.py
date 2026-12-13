@@ -1,0 +1,474 @@
+import hmac
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from html import escape
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+from shop import BRAND, MAX_MONEY, MAX_QUANTITY, ShopError, digest, integer, money, positive_id
+
+TABS = {
+    "/": "Tổng quan", "/products": "Sản phẩm", "/deposits": "Nạp tiền",
+    "/orders": "Đơn hàng", "/users": "Tài khoản", "/tickets": "Yêu cầu",
+}
+STATUS = {
+    "pending": "Đang chờ", "done": "Đã giao", "approved": "Đã duyệt",
+    "rejected": "Từ chối", "refunded": "Đã hoàn", "cancelled": "Đã hủy",
+}
+KINDS = {"deposit": "Nạp tiền", "purchase": "Mua hàng", "refund": "Hoàn tiền",
+         "referral": "Giới thiệu", "support": "Hỗ trợ", "rent": "Thuê bot"}
+STYLE = Path(__file__).with_name("admin.css")
+
+
+def esc(value):
+    return escape(str(value if value is not None else ""), quote=True)
+
+
+def badge(state):
+    return f'<span class="status {esc(state)}">{esc(STATUS.get(state, state))}</span>'
+
+
+def table(headers, rows):
+    if not rows:
+        return '<div class="empty">Chưa có dữ liệu.</div>'
+    head = "".join(f"<th scope=col>{esc(h)}</th>" for h in headers)
+    body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
+    return f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def link(path, text, css=""):
+    return f'<a href="{esc(path)}" class="{esc(css)}">{esc(text)}</a>'
+
+
+def field(label, name, value="", *, kind="text", required=False, attrs=""):
+    extra = " required" if required else ""
+    if kind == "textarea":
+        control = f'<textarea name="{esc(name)}" {attrs}{extra}>{esc(value)}</textarea>'
+    else:
+        control = f'<input type="{kind}" name="{esc(name)}" value="{esc(value)}" {attrs}{extra}>'
+    return f'<label>{esc(label)}{control}</label>'
+
+
+class Admin:
+    def __init__(self, shop, password):
+        self.shop = shop
+        self.password_hash = digest(password)
+        self.secure = os.getenv("SECURE_COOKIE", "0") == "1"
+        self.origin = os.getenv("ADMIN_ORIGIN", "").rstrip("/")
+        self.signing_key = secrets.token_bytes(32)
+        self.login_lock = threading.Lock()
+        self.attempts = []
+
+    def csrf(self, session):
+        return hmac.digest(self.signing_key, session.encode(), "sha256").hex()
+
+    def page(self, path, title, content, session=None, notice=""):
+        nav = ""
+        if session:
+            nav = '<aside><a class="brand" href="/"><i>H2</i><span>H2T<strong>ROBOSHOP</strong></span></a><nav>'
+            for url, label in TABS.items():
+                nav += link(url, label, "selected" if path == url or url == "/products" and path == "/product" else "")
+            nav += '</nav>' + self.form(session, "logout", {}, '<button class="quiet">Đăng xuất</button>') + '</aside>'
+        flash = f'<p class="notice" role="status">{esc(notice)}</p>' if notice else ""
+        return (
+            '<!doctype html><html lang="vi"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>{esc(title)} · {BRAND}</title><link rel="stylesheet" href="/admin.css"></head>'
+            f'<body class="{"layout" if session else "signin"}">{nav}<main>'
+            f'<header><p>{BRAND if not session else "QUẢN TRỊ SHOP"}</p><h1>{esc(title)}</h1></header>'
+            f'{flash}{content}</main></body></html>'
+        )
+
+    def form(self, session, action, hidden, contents, css=""):
+        fields = {"csrf": self.csrf(session), "action": action, **hidden}
+        inputs = "".join(f'<input type="hidden" name="{esc(k)}" value="{esc(v)}">' for k, v in fields.items())
+        return f'<form method="post" action="/admin" class="{esc(css)}">{inputs}{contents}</form>'
+
+    def login_form(self, notice=""):
+        password = field("Mật khẩu quản trị", "password", kind="password", required=True,
+                         attrs='autocomplete="current-password"')
+        return self.page("/login", "Đăng nhập quản trị",
+                         f'<form method="post" action="/login" class="panel fields">{password}'
+                         '<button>Đăng nhập</button></form>', notice=notice)
+
+    def section(self, path, params, session):
+        page = integer(params.get("page", "0"), 0, 100000)
+        uid = positive_id(params["uid"]) if params.get("uid") else None
+        offset = page * 25
+        where = "WHERE (? IS NULL OR user_id=?)"
+        s = self.shop
+        title = TABS.get(path, "Sản phẩm")
+        if path == "/":
+            stats = (
+                ("Tài khoản", "SELECT count(*) n FROM users", False),
+                ("Ví khách hàng", "SELECT coalesce(sum(balance),0) n FROM users", True),
+                ("Đơn đã giao", "SELECT count(*) n FROM orders WHERE status='done'", False),
+                ("Nạp đang chờ", "SELECT count(*) n FROM deposits WHERE status='pending'", False),
+            )
+            cards = []
+            for label, sql, currency in stats:
+                n = s.one(sql)["n"]
+                cards.append(f'<article class="metric"><span>{label}</span><strong>{money(n) if currency else n}</strong></article>')
+            recent = s.query("SELECT * FROM orders ORDER BY id DESC LIMIT 8")
+            return title, '<div class="metrics">' + "".join(cards) + '</div><section class="panel"><h2>Đơn gần đây</h2>' + table(
+                ("Đơn", "Khách hàng", "Tổng tiền", "Trạng thái", "Ngày tạo"),
+                [self.order_row(row) for row in recent]) + "</section>"
+        if path == "/product":
+            pid = positive_id(params["id"]) if params.get("id") else None
+            product = s.product(pid) if pid else {}
+            if product is None:
+                raise ShopError("Sản phẩm không tồn tại.")
+            fields = (
+                field("Tên sản phẩm", "name", product.get("name"), required=True, attrs="maxlength=120"),
+                field("Danh mục", "category", product.get("category"), required=True, attrs="maxlength=60"),
+                field("Đơn giá (VND)", "price", product.get("price"), kind="number", required=True,
+                      attrs=f"min=1 max={MAX_MONEY}"),
+                field("Giá theo số lượng", "tiers", product.get("tiers"), attrs='placeholder="10:45000 25:40000"'),
+                field("Mô tả", "description", product.get("description"), kind="textarea", attrs="maxlength=1200"),
+                '<label class="check"><input type="checkbox" name="active" value="1" ' +
+                ("checked" if product.get("active", 1) else "") + '> Hiển thị trong Telegram</label>',
+            )
+            html = self.form(session, "product", {"id": pid or ""}, "".join(fields) +
+                             '<button>Lưu sản phẩm</button>', "panel fields")
+            if pid:
+                html += '<section class="panel"><h2>Kho · ' + str(product["available"]) + ' vật phẩm còn lại</h2>'
+                html += self.form(session, "stock", {"id": pid}, field(
+                    "Mỗi dòng là một mã hoặc một nội dung giao hàng", "codes", kind="textarea",
+                    required=True, attrs='rows="6"') + '<button>Nhập kho</button>', "fields")
+                html += "</section>"
+            return product.get("name", "Thêm sản phẩm"), html
+        if path == "/products":
+            products = s.products(active=False, search=params.get("q", "")[:100], limit=26, offset=offset)
+            toolbar = '<div class="toolbar"><form method="get" class="search">' + field(
+                "Tìm sản phẩm", "q", params.get("q"), attrs="maxlength=100") + (
+                '<button class="secondary">Tìm</button></form>' + link("/product", "Thêm sản phẩm", "button") + "</div>"
+            )
+            content = toolbar + table(("Sản phẩm", "Danh mục", "Giá", "Trong kho", "Hiển thị"),
+                [(link(f'/product?id={p["id"]}', p["name"]), esc(p["category"]), money(p["price"]),
+                  str(p["available"]), "Có" if p["active"] else "Ẩn") for p in products[:25]])
+            count = len(products)
+        elif path == "/deposits":
+            records = s.query(f"""SELECT * FROM deposits {where} ORDER BY status<>'pending',id DESC
+                                 LIMIT 26 OFFSET ?""", uid, uid, offset)
+            content = table(("Yêu cầu nạp", "Khách hàng", "Số tiền", "Trạng thái", "Đối soát"),
+                [self.deposit_row(row, session) for row in records[:25]])
+            count = len(records)
+        elif path == "/orders":
+            oid = positive_id(params["id"]) if params.get("id") else None
+            if oid:
+                summary = s.one("SELECT user_id FROM orders WHERE id=?", oid)
+                if not summary:
+                    raise ShopError("Đơn hàng không tồn tại.")
+                order = s.order(summary["user_id"], oid)
+                return f"Đơn #{oid}", '<section class="panel">' + table(
+                    ("Sản phẩm", "Số lượng", "Đơn giá"),
+                    [(esc(row["name"]), str(row["quantity"]), money(row["price"])) for row in order["lines"]]
+                ) + f'<p><strong>{money(order["total"])}</strong> · {badge(order["status"])}</p></section>'
+            records = s.query(f"SELECT * FROM orders {where} ORDER BY id DESC LIMIT 26 OFFSET ?", uid, uid, offset)
+            content = table(("Đơn", "Khách hàng", "Tổng tiền", "Trạng thái", "Ngày tạo"),
+                            [self.order_row(row) for row in records[:25]])
+            count = len(records)
+        elif path == "/users":
+            search = params.get("q", "")[:100]
+            pattern = "%" + search.lstrip("@") + "%"
+            records = s.query("""SELECT * FROM users WHERE (cast(id AS TEXT) LIKE ? OR name LIKE ?
+                                 OR username LIKE ?) AND (? IS NULL OR id=?)
+                                 ORDER BY id DESC LIMIT 26 OFFSET ?""", pattern, pattern, pattern, uid, uid, offset)
+            toolbar = '<div class="toolbar"><form method="get" class="search">' + field(
+                "Tìm theo tên hoặc Telegram ID", "q", search, attrs="maxlength=100") + (
+                '<button class="secondary">Tìm</button></form></div>'
+            )
+            content = toolbar + table(("Khách hàng", "Số dư", "Trạng thái", "Hoạt động", "Quản lý"), [
+                self.user_row(row, session) for row in records[:25]
+            ])
+            if uid:
+                changes = s.query("SELECT * FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 50", uid)
+                content += '<section class="panel"><h2>50 giao dịch ví gần nhất</h2>' + table(
+                    ("Giao dịch", "Biến động", "Số dư", "Ngày tạo"), [
+                        (esc(KINDS[r["kind"]]), money(r["amount"]), money(r["balance"]), esc(r["created"])) for r in changes
+                    ]) + "</section>"
+            count = len(records)
+        else:
+            records = s.query(f"""SELECT * FROM tickets {where} ORDER BY status<>'pending',id DESC
+                                  LIMIT 26 OFFSET ?""", uid, uid, offset)
+            content = table(("Yêu cầu", "Khách hàng", "Nội dung", "Trạng thái", "Xử lý"),
+                            [self.ticket_row(row, session) for row in records[:25]])
+            count = len(records)
+        pager = []
+        for enabled, destination, label in ((page > 0, page - 1, "Trang trước"), (count > 25, page + 1, "Trang sau")):
+            if enabled:
+                query = {k: v for k, v in params.items() if k in ("q", "uid")}
+                query["page"] = destination
+                pager.append(link(path + "?" + urlencode(query), label, "button secondary"))
+        if pager:
+            content += '<div class="pager">' + "".join(pager) + "</div>"
+        return title, content
+
+    @staticmethod
+    def order_row(row):
+        return (link(f'/orders?id={row["id"]}', f'#{row["id"]}'),
+                link(f'/users?uid={row["user_id"]}', row["user_id"]), money(row["total"]),
+                badge(row["status"]), esc(row["created"]))
+
+    def deposit_row(self, row, session):
+        controls = esc(row["bank_ref"]) + "<br>" + esc(row["note"])
+        if row["status"] == "pending":
+            inputs = field("Mã giao dịch trên sao kê", "bank_ref", attrs="maxlength=100")
+            inputs += field("Ghi chú", "note", attrs="maxlength=500")
+            inputs += ('<div class="actions"><button name="decision" value="approve">Xác nhận đã nhận</button>'
+                       '<button class="secondary" name="decision" value="reject">Từ chối</button></div>')
+            controls = self.form(session, "deposit", {"id": row["id"]}, inputs, "fields compact")
+        return (f'<strong>{esc(row["memo"])}</strong><br><small>{esc(row["created"])}</small>',
+                link(f'/users?uid={row["user_id"]}', row["user_id"]), money(row["amount"]),
+                badge(row["status"]), controls)
+
+    def user_row(self, row, session):
+        uid = row["id"]
+        controls = self.form(session, "block", {"id": uid, "blocked": 1 - row["blocked"]},
+                             '<button class="secondary">' + ("Mở khóa" if row["blocked"] else "Khóa mua hàng") + "</button>")
+        return (link(f"/users?uid={uid}", row["name"] or uid) +
+                f'<br><small>{esc(row["username"])} · {uid}</small>', money(row["balance"]),
+                "Đang khóa" if row["blocked"] else "Hoạt động",
+                link(f"/orders?uid={uid}", "Đơn") + " · " + link(f"/deposits?uid={uid}", "Nạp"), controls)
+
+    def ticket_row(self, row, session):
+        controls = esc(row["note"])
+        if row["status"] == "pending":
+            label = "Hoàn tiền vào ví" if row["kind"] == "refund" else "Chấp nhận"
+            inputs = field("Phản hồi", "note", attrs="maxlength=500")
+            inputs += (f'<div class="actions"><button name="decision" value="approve">{label}</button>'
+                       '<button class="secondary" name="decision" value="reject">Từ chối</button></div>')
+            controls = self.form(session, "ticket", {"id": row["id"]}, inputs, "fields compact")
+        order = "<br>" + link(f'/orders?id={row["order_id"]}', f'Đơn #{row["order_id"]}') if row["order_id"] else ""
+        return (f'#{row["id"]} · {KINDS[row["kind"]]}{order}',
+                link(f'/users?uid={row["user_id"]}', row["user_id"]), esc(row["details"]),
+                badge(row["status"]), controls)
+
+    def apply(self, data):
+        action = data.get("action")
+        decision = data.get("decision")
+        if action == "product":
+            return f'/product?id={self.shop.save_product(data)}', "Đã lưu sản phẩm."
+        pid = positive_id(data.get("id"))
+        if action == "stock":
+            count = self.shop.import_stock(pid, data.get("codes", ""))
+            return f"/product?id={pid}", f"Đã nhập {count} mã mới."
+        if action == "block":
+            self.shop.set_block(pid, integer(data.get("blocked"), 0, 1))
+            return f"/users?uid={pid}", "Đã cập nhật tài khoản."
+        if decision not in ("approve", "reject"):
+            raise ShopError("Chọn cách xử lý yêu cầu.")
+        approve = decision == "approve"
+        if action == "deposit":
+            self.shop.review_deposit(pid, approve, data.get("bank_ref", ""), data.get("note", ""))
+            return "/deposits", "Đã xử lý yêu cầu nạp tiền."
+        if action == "ticket":
+            self.shop.review_ticket(pid, approve, data.get("note", ""))
+            return "/tickets", "Đã xử lý yêu cầu."
+        raise ShopError("Thao tác không hợp lệ.")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "H2T"
+    sys_version = ""
+
+    @property
+    def admin(self):
+        return self.server.admin
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(15)
+
+    def log_message(self, _format, *_args):
+        return
+
+    def send(self, content, status=200, kind="text/html; charset=utf-8", headers=()):
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        body = content.encode("utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in headers:
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def redirect(self, path, cookie=None, notice=""):
+        if notice:
+            path += ("&" if "?" in path else "?") + urlencode({"notice": notice})
+        headers = [("Location", path)]
+        if cookie is not None:
+            value = f"h2t_session={cookie}; Path=/; HttpOnly; SameSite=Strict"
+            value += "; Max-Age=28800" if cookie else "; Max-Age=0"
+            if self.admin.secure:
+                value += "; Secure"
+            headers.append(("Set-Cookie", value))
+        self.send("", 303, headers=headers)
+
+    def session(self):
+        jar = SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+            raw = jar["h2t_session"].value
+        except (CookieError, KeyError):
+            return None
+        sid = digest(raw)
+        if self.admin.shop.one("SELECT 1 FROM sessions WHERE id=? AND expires>?", sid, int(time.time())):
+            return sid
+        return None
+
+    def login(self, data):
+        now = int(time.time())
+        with self.admin.login_lock:
+            self.admin.attempts[:] = [t for t in self.admin.attempts if now - t < 60]
+            if len(self.admin.attempts) >= 10:
+                self.send(self.admin.login_form("Thử lại sau một phút."), 429)
+                return
+            valid = hmac.compare_digest(self.admin.password_hash, digest(data.get("password", "")))
+            if not valid:
+                self.admin.attempts.append(now)
+        if not valid:
+            self.send(self.admin.login_form("Mật khẩu không hợp lệ."), 401)
+            return
+        token = secrets.token_urlsafe(32)
+        with self.admin.shop.connect(write=True) as db:
+            db.execute("DELETE FROM sessions WHERE expires<=?", (now,))
+            db.execute("INSERT INTO sessions VALUES(?,?)", (digest(token), now + 28800))
+        self.redirect("/", cookie=token)
+
+    def inputs(self, *, api=False):
+        length = integer(self.headers.get("Content-Length"), 1, 1_600_000)
+        content = self.rfile.read(length).decode("utf-8")
+        if api:
+            if self.headers.get_content_type() != "application/json":
+                raise ShopError("Dùng Content-Type: application/json.")
+            data = json.loads(content)
+            if not isinstance(data, dict):
+                raise ShopError("Yêu cầu JSON không hợp lệ.")
+            return data
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            raise ShopError("Biểu mẫu không hợp lệ.")
+        return {k: v[-1] for k, v in parse_qs(content, keep_blank_values=True, max_num_fields=32).items()}
+
+    def json(self, data, status=200):
+        self.send(json.dumps(data, ensure_ascii=False), status, "application/json; charset=utf-8")
+
+    def api(self, path, params):
+        shop = self.admin.shop
+        key = self.headers.get("Authorization", "").removeprefix("Bearer ")
+        user = shop.one("SELECT id,balance FROM users WHERE blocked=0 AND api_hash=?", digest(key)) if key.startswith("h2t_") else None
+        if not user:
+            self.json({"error": "API key không hợp lệ."}, 401)
+            return
+        uid = user["id"]
+        if self.command == "GET" and path == "/api/v1/wallet":
+            self.json({"balance": user["balance"], "currency": "VND"})
+        elif self.command == "GET" and path == "/api/v1/products":
+            page = integer(params.get("page", "0"), 0, 10000)
+            products = shop.products(search=params.get("q", "")[:100], limit=51, offset=page * 50)
+            for product in products:
+                product.pop("search")
+            self.json({"items": products[:50], "next_page": page + 1 if len(products) > 50 else None})
+        elif self.command == "GET" and re.fullmatch(r"/api/v1/orders/\d{1,16}", path):
+            self.json(shop.order(uid, positive_id(path.rsplit("/", 1)[1])))
+        elif self.command == "POST" and path == "/api/v1/orders":
+            key = self.headers.get("Idempotency-Key", "")
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,100}", key):
+                raise ShopError("Thiếu Idempotency-Key hợp lệ (8–100 ký tự).")
+            data = self.inputs(api=True)
+            pid = positive_id(data.get("product_id"))
+            qty = integer(data.get("quantity"), 1, MAX_QUANTITY)
+            maximum = integer(data.get("max_total"), 1, MAX_MONEY * MAX_QUANTITY)
+            order_id = shop.purchase(uid, "api:" + key, items=[(pid, qty)], maximum=maximum)
+            self.json(shop.order(uid, order_id))
+        else:
+            self.json({"error": "Không tìm thấy đường dẫn."}, 404)
+
+    def do_GET(self):
+        self.route()
+
+    def do_POST(self):
+        self.route()
+
+    def route(self):
+        target = urlsplit(self.path)
+        path = target.path
+        api = path.startswith("/api/")
+        sid = None
+        try:
+            params = {k: v[-1] for k, v in parse_qs(target.query, keep_blank_values=True, max_num_fields=12).items()}
+            if api:
+                if not self.admin.secure and self.server.server_address[0] not in ("127.0.0.1", "::1"):
+                    self.json({"error": "API chỉ mở trên HTTPS hoặc loopback."}, 403)
+                    return
+                self.api(path, params)
+                return
+            if self.command == "GET" and path == "/healthz":
+                self.send("ok\n", kind="text/plain; charset=utf-8")
+                return
+            if self.command == "GET" and path == "/admin.css":
+                self.send(STYLE.read_text(), kind="text/css; charset=utf-8")
+                return
+            if self.command == "POST":
+                expected_origin = self.admin.origin or "http://" + self.headers.get("Host", "")
+                origin = self.headers.get("Origin")
+                site = self.headers.get("Sec-Fetch-Site")
+                if origin != expected_origin and not (origin in (None, "null") and site == "same-origin") or site == "cross-site":
+                    self.send("Yêu cầu không hợp lệ.", 403)
+                    return
+                if path == "/login":
+                    self.login(self.inputs())
+                    return
+            sid = self.session()
+            if not sid:
+                if path == "/login" and self.command == "GET":
+                    self.send(self.admin.login_form())
+                else:
+                    self.redirect("/login")
+                return
+            if self.command == "POST" and path == "/admin":
+                data = self.inputs()
+                if not hmac.compare_digest(self.admin.csrf(sid), data.get("csrf", "")):
+                    self.send("Phiên đã thay đổi. Hãy tải lại trang.", 403)
+                    return
+                if data.get("action") == "logout":
+                    with self.admin.shop.connect(write=True) as db:
+                        db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+                    self.redirect("/login", cookie="")
+                else:
+                    location, notice = self.admin.apply(data)
+                    self.redirect(location, notice=notice)
+            elif self.command == "GET" and (path in TABS or path == "/product"):
+                title, content = self.admin.section(path, params, sid)
+                self.send(self.admin.page(path, title, content, sid, params.get("notice", "")[:500]))
+            else:
+                self.send(self.admin.page("/", "Không tìm thấy trang", link("/", "Tổng quan"), sid), 404)
+        except ValueError as error:
+            message = str(error) if isinstance(error, ShopError) else "Yêu cầu không hợp lệ."
+            if api:
+                self.json({"error": message}, 400)
+            else:
+                self.send(self.admin.page("/", "Không thể xử lý yêu cầu",
+                                          link("/", "Về tổng quan"), sid, message), 400)
+
+
+def serve(shop, password, host, port):
+    if len(password) < 12:
+        raise ValueError("ADMIN_PASSWORD cần tối thiểu 12 ký tự.")
+    admin = Admin(shop, password)
+    if host not in ("127.0.0.1", "localhost") and not (admin.secure and admin.origin.startswith("https://")):
+        raise ValueError("Cấu hình reverse proxy HTTPS, SECURE_COOKIE và ADMIN_ORIGIN trước khi đổi HOST.")
+    with ThreadingHTTPServer((host, port), Handler) as server:
+        server.admin = admin
+        print(f"Quản trị: http://{host}:{server.server_port}", flush=True)
+        server.serve_forever()

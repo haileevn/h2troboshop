@@ -1,0 +1,44 @@
+services:
+  admin:
+    build: .
+    command: ["python", "run.py", "admin"]
+    restart: unless-stopped
+    expose: ["8787"]
+    volumes:
+      - shop-data:/app/data
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      DATABASE: /app/data/shop.sqlite3
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
+      SECURE_COOKIE: "1"
+      ADMIN_ORIGIN: https://roboshop.h2t.dev
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8787/healthz', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  bot:
+    build: .
+    command: ["python", "run.py", "bot"]
+    restart: unless-stopped
+    depends_on:
+      admin:
+        condition: service_healthy
+    volumes:
+      - shop-data:/app/data
+    environment:
+      DATABASE: /app/data/shop.sqlite3
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?}
+      BANK_NAME: ${BANK_NAME:-}
+      BANK_ACCOUNT: ${BANK_ACCOUNT:-}
+      BANK_HOLDER: ${BANK_HOLDER:-}
+      SUPPORT_TELEGRAM: ${SUPPORT_TELEGRAM:-}
+      NEWS_CHANNEL: ${NEWS_CHANNEL:-}
+      MIN_DEPOSIT: ${MIN_DEPOSIT:-10000}
+      REFERRAL_REWARD: ${REFERRAL_REWARD:-0}
+
+volumes:
+  shop-data:

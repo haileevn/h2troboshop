@@ -1,0 +1,52 @@
+# H2T ROBOSHOP
+
+Bot Telegram bán vật phẩm số với trang quản trị tiếng Việt. Bot và web dùng chung cơ sở dữ liệu SQLite. Dự án chạy với Python 3.10 trở lên và thư viện chuẩn.
+
+[Hướng dẫn cài trên Coolify cho roboshop.h2t.dev](COOLIFY.md)
+
+## Mở bản demo
+
+```sh
+python3 run.py demo
+```
+
+Mở [quản trị demo](http://127.0.0.1:8787/login) và đăng nhập bằng mật khẩu `H2T-demo-chi-em`. Demo chỉ lắng nghe tại máy này, tạo dữ liệu mẫu trong thư mục tạm và chạy riêng với cơ sở dữ liệu thật.
+
+## Chạy shop
+
+1. Tạo bot qua [@BotFather](https://t.me/BotFather). Chọn tên hiển thị **H2T ROBOSHOP** và một username còn trống kết thúc bằng `bot`. Bot sẽ tự đặt tên hiển thị và menu lệnh khi khởi động.
+2. Tạo cấu hình riêng tư bằng `cp .env.example .env && chmod 600 .env`. Điền `TELEGRAM_BOT_TOKEN` và `ADMIN_PASSWORD` (tối thiểu 12 ký tự). Điền `BANK_NAME`, `BANK_ACCOUNT`, `BANK_HOLDER` để mở chức năng nạp tiền. `SUPPORT_TELEGRAM` và `NEWS_CHANNEL` nhận username Telegram nếu shop có kênh hỗ trợ hoặc thông báo.
+3. Từ cùng thư mục dự án, chạy hai tiến trình sau. Dùng một tiến trình bot cho mỗi token.
+
+```sh
+python3 run.py admin
+python3 run.py bot
+```
+
+Cấu hình của lần cài đặt này dùng [127.0.0.1:8789](http://127.0.0.1:8789) cho quản trị và cổng 8787 cho demo. Mật khẩu quản trị thật nằm ở biến `ADMIN_PASSWORD` trong `.env`. Sau khi sửa cấu hình Telegram hoặc ngân hàng, khởi động lại `python3 run.py bot`. Nếu dùng reverse proxy HTTPS, giữ ứng dụng trên loopback, đặt `SECURE_COOKIE=1` và `ADMIN_ORIGIN` bằng origin HTTPS của web quản trị rồi cấu hình proxy chuyển tiếp các đường dẫn cần dùng. Cơ sở dữ liệu thật nằm ở `data/shop.sqlite3` theo mặc định. Sao lưu bằng công cụ SQLite hỗ trợ backup khi tiến trình đang chạy.
+
+## Vận hành
+
+Telegram yêu cầu [Telegram Stars](https://core.telegram.org/bots/payments-stars#faq) cho thanh toán hàng số trong ứng dụng. Bản này có ví VND đối soát thủ công, chưa tích hợp Telegram Stars. Chỉ đưa luồng ví VND vào sử dụng cho trường hợp phù hợp với quy định thanh toán của Telegram.
+
+- **Sản phẩm và kho.** Tạo danh mục bằng trường Danh mục của sản phẩm. Tắt hiển thị để ngừng bán. Mỗi dòng nhập kho là nội dung giao cho một lượt mua. Ví dụ `10:45000 25:40000` áp dụng đơn giá tương ứng khi mua từ 10 hoặc 25 vật phẩm của cùng một sản phẩm.
+- **Đối soát nạp tiền.** Khách nhận số tài khoản, số tiền và nội dung chuyển khoản duy nhất. Khi tiền đã về, so khớp cả nội dung và số tiền trên sao kê, rồi nhập mã giao dịch ngân hàng và xác nhận yêu cầu. Một mã giao dịch chỉ được duyệt một lần. Khách nhận thông báo và kiểm tra giao dịch trong Ví.
+- **Mua hàng.** Khách chọn sản phẩm, số lượng và xác nhận tổng tiền trong giỏ hàng. Shop trừ ví, ghi đơn và giữ mã giao hàng cùng lúc. Khách xem lại mã từ lịch sử đơn.
+- **Hoàn tiền.** Khách chọn đơn và gửi lý do. Duyệt yêu cầu hoàn toàn bộ tiền đơn vào ví. Mã đã giao vẫn được ghi nhận đã xuất kho. Quản trị viên xem sổ giao dịch của từng tài khoản và có thể khóa hoặc mở quyền mua hàng.
+- **Hỗ trợ và thuê bot.** Bot tạo yêu cầu chuyển đến tab Yêu cầu. Quản trị viên xử lý và gửi phản hồi qua Telegram. Tính năng thuê bot tiếp nhận yêu cầu để shop trao đổi và bàn giao.
+- **Giới thiệu.** Mỗi khách có link riêng. Đặt `REFERRAL_REWARD` bằng số VND muốn thưởng khi người được giới thiệu có khoản nạp đầu tiên được duyệt. Giá trị mặc định là 0.
+- **Thông báo hàng mới.** Khách bật theo dõi trong trang sản phẩm. Bot gửi thông báo khi shop nhập thêm mã mới cho sản phẩm đang bán.
+- **Ngôn ngữ.** Menu khách hàng có tiếng Việt và tiếng Anh. Thông báo vận hành, lỗi kiểm tra và quản trị sử dụng tiếng Việt.
+
+## API khách hàng
+
+Tạo hoặc thu hồi khóa từ `/apikey`. Gửi khóa bằng header `Authorization: Bearer <key>`. Khóa có quyền mua hàng từ ví.
+
+| Phương thức và đường dẫn | Chức năng |
+| --- | --- |
+| GET `/api/v1/products?q=&page=0` | Danh mục, giá và tồn kho |
+| GET `/api/v1/wallet` | Số dư VND |
+| GET `/api/v1/orders/{id}` | Đơn thuộc tài khoản gọi API |
+| POST `/api/v1/orders` | Mua vật phẩm, trừ ví và nhận mã |
+
+Gửi POST với `Content-Type: application/json`, `Idempotency-Key` riêng cho mỗi lần mua và JSON dạng `{"product_id":1,"quantity":2,"max_total":100000}`. Khi thử lại cùng giao dịch, gửi cùng khóa và cùng dữ liệu. Nếu giá vượt `max_total`, đơn sẽ bị từ chối.
