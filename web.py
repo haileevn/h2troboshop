@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from bank_payments import BankConfig, WEBHOOK_PATH, qr_png, sepay_event
 from shop import BRAND, MAX_MONEY, MAX_QUANTITY, WALLET_LABELS, ShopError, digest, integer, money, payment_units, positive_id
 
 TABS = {
@@ -21,6 +22,10 @@ STATUS = {
     "pending": "Đang chờ", "done": "Đã giao", "approved": "Đã duyệt",
     "rejected": "Từ chối", "refunded": "Đã hoàn", "cancelled": "Đã hủy",
 }
+RECEIPT_STATUS = {"credited": "Đã cộng ví", "manual": "Đã duyệt thủ công", "duplicate": "Trùng giao dịch",
+                  "amount_mismatch": "Lệch số tiền", "unmatched": "Thiếu mã khớp", "wrong_account": "Sai tài khoản nhận",
+                  "closed_request": "Yêu cầu đã đóng", "destination_changed": "Thông tin nhận khác",
+                  "blocked_user": "Tài khoản khách bị khóa", "missing_ref": "Thiếu mã sao kê"}
 KINDS = {"deposit": "Nạp tiền", "purchase": "Mua hàng", "refund": "Hoàn tiền",
          "referral": "Giới thiệu", "support": "Hỗ trợ", "rent": "Thuê bot"}
 STYLE = Path(__file__).with_name("admin.css")
@@ -63,6 +68,8 @@ class Admin:
         self.password_hash = digest(password)
         self.secure = os.getenv("SECURE_COOKIE", "0") == "1"
         self.origin = os.getenv("ADMIN_ORIGIN", "").rstrip("/")
+        self.bank = BankConfig.load()
+        self.sepay_key = os.getenv("SEPAY_WEBHOOK_KEY", "").strip()
         self.signing_key = secrets.token_bytes(32)
         self.login_lock = threading.Lock()
         self.attempts = []
@@ -199,6 +206,12 @@ class Admin:
                                  LIMIT 26 OFFSET ?""", uid, uid, offset)
             content = table(("Yêu cầu nạp", "Khách hàng", "Số tiền", "Trạng thái", "Đối soát"),
                 [self.deposit_row(row, session) for row in records[:25]])
+            receipts = s.query("""SELECT b.* FROM bank_receipts b LEFT JOIN deposits d ON d.id=b.deposit_id
+                                 WHERE (? IS NULL OR d.user_id=?) ORDER BY b.created DESC,b.provider_id DESC LIMIT 30""", uid, uid)
+            content += '<section class="panel"><h2>30 giao dịch gần nhất từ SePay</h2>' + table(
+                ("Mã trên sao kê", "Yêu cầu", "Tiền thực nhận", "Đối soát"),
+                [(esc(r["bank_ref"] or f'SePay #{r["provider_id"]}'), esc(r["memo"] or "—"), money(r["amount"]), esc(RECEIPT_STATUS[r["result"]]))
+                 for r in receipts]) + "</section>"
             count = len(records)
         elif path == "/orders":
             oid = positive_id(params["id"]) if params.get("id") else None
@@ -272,7 +285,8 @@ class Admin:
             inputs += ('<div class="actions"><button name="decision" value="approve">Xác nhận đã nhận</button>'
                        '<button class="secondary" name="decision" value="reject">Từ chối</button></div>')
             controls = self.form(session, "deposit", {"id": row["id"]}, inputs, "fields compact")
-        return (f'<strong>{esc(row["memo"])}</strong><br><small>{esc(row["created"])}</small>',
+        wallet = "Ví vốn Partner" if row["target"] == "partner" else "Ví Telegram"
+        return (f'<strong>{esc(row["memo"])}</strong><br><small>{wallet} · {esc(row["created"])}</small>',
                 link(f'/users?uid={row["user_id"]}', row["user_id"]), money(row["amount"]),
                 badge(row["status"]), controls)
 
@@ -347,11 +361,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
-        policy = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        policy = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
         if login_script:
             policy += "; script-src 'self'"
         self.send_header("Content-Security-Policy", policy)
-        body = content.encode("utf-8")
+        body = content if isinstance(content, bytes) else content.encode("utf-8")
         self.send_header("Content-Length", str(len(body)))
         for key, value in headers:
             self.send_header(key, value)
@@ -476,6 +490,15 @@ class Handler(BaseHTTPRequestHandler):
         if not session:
             self.redirect("/partner/login")
             return
+        if path == "/partner/wallet/qr" and self.command == "GET":
+            row = self.admin.shop.one("""SELECT * FROM deposits WHERE id=? AND user_id=? AND target='partner'
+                                      AND status='pending' AND bank_bin<>''""",
+                                      positive_id(params.get("id")), session["owner"])
+            if not row:
+                self.send("Không tìm thấy mã QR.", 404)
+                return
+            self.send(qr_png(row), kind="image/png")
+            return
         section = path.removeprefix("/partner/")
         if section == "export" and self.command == "GET":
             filename, result = portal.export(session["owner"], params)
@@ -534,6 +557,24 @@ class Handler(BaseHTTPRequestHandler):
     def json(self, data, status=200):
         self.send(json.dumps(data, ensure_ascii=False), status, "application/json; charset=utf-8")
 
+    def sepay_webhook(self):
+        bank, key = self.admin.bank, self.admin.sepay_key
+        if not self.admin.secure or len(key) < 24 or not bank.ready or not bank.gateway:
+            self.json({"success": False}, 503)
+            return
+        provided = self.headers.get("Authorization", "")
+        if not hmac.compare_digest(digest(provided), digest("Apikey " + key)):
+            self.json({"success": False}, 401)
+            return
+        try:
+            event = sepay_event(self.inputs(api=True))
+        except ValueError:
+            self.json({"success": False}, 400)
+            return
+        if event:
+            self.admin.shop.reconcile_deposit(event, account=bank.account, gateway=bank.gateway)
+        self.json({"success": True})
+
     def api(self, path, params):
         shop = self.admin.shop
         key = self.headers.get("Authorization", "").removeprefix("Bearer ")
@@ -579,6 +620,9 @@ class Handler(BaseHTTPRequestHandler):
         sid = None
         try:
             params = {k: v[-1] for k, v in parse_qs(target.query, keep_blank_values=True, max_num_fields=12).items()}
+            if path == WEBHOOK_PATH and self.command == "POST":
+                self.sepay_webhook()
+                return
             if api:
                 if not self.admin.secure and self.server.server_address[0] not in ("127.0.0.1", "::1"):
                     self.json({"error": "API chỉ mở trên HTTPS hoặc loopback."}, 403)

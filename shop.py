@@ -57,6 +57,16 @@ CREATE TABLE IF NOT EXISTS deposits (
     created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(user_id, request_key)
 );
+CREATE TABLE IF NOT EXISTS partner_bank_ledger (
+    deposit_id INTEGER PRIMARY KEY REFERENCES deposits(id), user_id INTEGER NOT NULL REFERENCES users(id),
+    amount INTEGER NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS bank_receipts (
+    provider_id INTEGER PRIMARY KEY, bank_ref TEXT UNIQUE, deposit_id INTEGER REFERENCES deposits(id),
+    amount INTEGER NOT NULL, account TEXT NOT NULL, gateway TEXT NOT NULL,
+    memo TEXT, result TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS bank_receipt_deposit ON bank_receipts(deposit_id);
 CREATE TABLE IF NOT EXISTS ledger (
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
     amount INTEGER NOT NULL, balance INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -173,18 +183,24 @@ class Shop:
 
     def migrate(self):
         with self.connect(write=True) as db:
-            if db.execute("PRAGMA user_version").fetchone()[0] >= 1:
-                return
-            db.execute("ALTER TABLE users ADD COLUMN demo_balance INTEGER NOT NULL DEFAULT 0 CHECK (demo_balance >= 0)")
-            db.execute("ALTER TABLE products ADD COLUMN demo INTEGER NOT NULL DEFAULT 0 CHECK (demo IN (0,1))")
-            db.execute("ALTER TABLE orders ADD COLUMN demo INTEGER NOT NULL DEFAULT 0 CHECK (demo IN (0,1))")
-            db.execute("ALTER TABLE notifications ADD COLUMN product_id INTEGER REFERENCES products(id)")
-            # Earlier deployments had visibly marked demo products. Migrate only products
-            # whose existing fulfillment codes all use the reserved test prefix.
-            db.execute("""UPDATE products SET demo=1 WHERE name LIKE 'DEMO · %'
-                          AND NOT EXISTS (SELECT 1 FROM stock WHERE product_id=products.id
-                                          AND substr(code,1,?)<>?)""", (len(DEMO_PREFIX), DEMO_PREFIX))
-            db.execute("PRAGMA user_version = 1")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version < 1:
+                db.execute("ALTER TABLE users ADD COLUMN demo_balance INTEGER NOT NULL DEFAULT 0 CHECK (demo_balance >= 0)")
+                db.execute("ALTER TABLE products ADD COLUMN demo INTEGER NOT NULL DEFAULT 0 CHECK (demo IN (0,1))")
+                db.execute("ALTER TABLE orders ADD COLUMN demo INTEGER NOT NULL DEFAULT 0 CHECK (demo IN (0,1))")
+                db.execute("ALTER TABLE notifications ADD COLUMN product_id INTEGER REFERENCES products(id)")
+                # Earlier deployments had visibly marked demo products. Migrate only products
+                # whose existing fulfillment codes all use the reserved test prefix.
+                db.execute("""UPDATE products SET demo=1 WHERE name LIKE 'DEMO · %'
+                              AND NOT EXISTS (SELECT 1 FROM stock WHERE product_id=products.id
+                                              AND substr(code,1,?)<>?)""", (len(DEMO_PREFIX), DEMO_PREFIX))
+                db.execute("PRAGMA user_version = 1")
+            if version < 2:
+                db.execute("ALTER TABLE deposits ADD COLUMN target TEXT NOT NULL DEFAULT 'wallet' CHECK (target IN ('wallet','partner'))")
+                for column in ("bank_name", "bank_account", "bank_holder", "bank_bin", "bank_gateway"):
+                    db.execute(f"ALTER TABLE deposits ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+                db.execute("CREATE INDEX IF NOT EXISTS deposits_owner_target ON deposits(user_id,target,status)")
+                db.execute("PRAGMA user_version = 2")
 
     @contextmanager
     def connect(self, write=False):
@@ -493,29 +509,59 @@ class Shop:
                     oid, line["product_id"])]
         return order
 
-    def deposit(self, uid, amount, request_key):
+    def deposit(self, uid, amount, request_key, *, target="wallet", bank=None):
         amount = integer(amount, self.min_deposit, MAX_MONEY)
+        fields = bank or {}
+        bank_details = tuple(fields.get(k, "") for k in ("bank_name", "bank_account", "bank_holder", "bank_bin", "bank_gateway"))
+        if target not in ("wallet", "partner"):
+            raise ShopError("Ví nạp không hợp lệ.")
         with self.connect(write=True) as db:
             self.require_user(db, uid)
             row = db.execute("SELECT * FROM deposits WHERE user_id=? AND request_key=?",
                              (uid, request_key)).fetchone()
             if row:
+                if row["target"] != target or row["amount"] != amount:
+                    raise ShopError("Yêu cầu nạp này đã dùng cho giao dịch khác.")
                 return dict(row)
-            pending = db.execute("SELECT count(*) FROM deposits WHERE user_id=? AND status='pending'",
-                                 (uid,)).fetchone()[0]
+            pending = db.execute("SELECT count(*) FROM deposits WHERE user_id=? AND target=? AND status='pending'",
+                                 (uid, target)).fetchone()[0]
             if pending >= 10:
-                raise ShopError("Bạn có 10 yêu cầu đang chờ. Hãy hủy yêu cầu không sử dụng trong Ví.")
+                raise ShopError("Ví này có 10 yêu cầu đang chờ. Hãy hủy yêu cầu chưa chuyển khoản.")
             memo = "H2T" + secrets.token_hex(6).upper()
-            did = db.execute("INSERT INTO deposits(user_id,amount,memo,request_key) VALUES(?,?,?,?)",
-                             (uid, amount, memo, request_key)).lastrowid
+            did = db.execute("""INSERT INTO deposits(user_id,amount,memo,request_key,target,bank_name,
+                                bank_account,bank_holder,bank_bin,bank_gateway) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                             (uid, amount, memo, request_key, target, *bank_details)).lastrowid
             return dict(db.execute("SELECT * FROM deposits WHERE id=?", (did,)).fetchone())
 
-    def cancel_deposit(self, uid, did):
+    def cancel_deposit(self, uid, did, target="wallet"):
         with self.connect(write=True) as db:
             self.require_user(db, uid)
-            if not db.execute("""UPDATE deposits SET status='cancelled'
-                                 WHERE id=? AND user_id=? AND status='pending'""", (did, uid)).rowcount:
+            if not db.execute("""SELECT 1 FROM deposits WHERE id=? AND user_id=? AND target=?
+                                 AND status='pending'""", (did, uid, target)).fetchone():
                 raise ShopError("Yêu cầu đã được xử lý hoặc không tồn tại.")
+            if db.execute("""SELECT 1 FROM bank_receipts WHERE deposit_id=? AND result NOT IN
+                             ('wrong_account','destination_changed')""", (did,)).fetchone():
+                raise ShopError("Đã ghi nhận giao dịch ngân hàng. Liên hệ hỗ trợ để đối soát.")
+            db.execute("UPDATE deposits SET status='cancelled' WHERE id=?", (did,))
+
+    def _settle_deposit(self, db, row, approve, bank_ref, note):
+        did, uid = row["id"], row["user_id"]
+        db.execute("UPDATE deposits SET status=?,bank_ref=?,note=? WHERE id=?",
+                   ("approved" if approve else "rejected", bank_ref if approve else None, note, did))
+        if approve and row["target"] == "partner":
+            db.execute("INSERT INTO partner_bank_ledger(deposit_id,user_id,amount) VALUES(?,?,?)",
+                       (did, uid, row["amount"]))
+        elif approve:
+            self.ledger(db, uid, row["amount"], "deposit", did, bank_ref)
+            referrer = db.execute("SELECT referrer FROM users WHERE id=?", (uid,)).fetchone()[0]
+            if referrer and self.referral_reward and db.execute(
+                "INSERT OR IGNORE INTO referral_rewards VALUES(?)", (uid,)
+            ).rowcount:
+                self.ledger(db, referrer, self.referral_reward, "referral", uid)
+                self.notify(db, referrer, f"🎁 Thưởng giới thiệu {money(self.referral_reward)}.")
+        status = "đã được duyệt" if approve else "đã bị từ chối"
+        wallet = "Ví vốn Partner VND" if row["target"] == "partner" else "Ví Telegram"
+        self.notify(db, uid, f'{wallet}: khoản nạp {row["memo"]} ({money(row["amount"])}) {status}.\n{note}'.strip())
 
     def review_deposit(self, did, approve, bank_ref, note):
         bank_ref, note = bank_ref.strip().upper(), note.strip()[:500]
@@ -525,21 +571,52 @@ class Shop:
             row = db.execute("SELECT * FROM deposits WHERE id=?", (did,)).fetchone()
             if not row or row["status"] != "pending":
                 raise ShopError("Yêu cầu nạp đã được xử lý hoặc không tồn tại.")
-            if approve and db.execute("SELECT 1 FROM deposits WHERE bank_ref=?", (bank_ref,)).fetchone():
-                raise ShopError("Mã giao dịch ngân hàng đã được dùng.")
-            uid = row["user_id"]
-            db.execute("UPDATE deposits SET status=?,bank_ref=?,note=? WHERE id=?",
-                       ("approved" if approve else "rejected", bank_ref if approve else None, note, did))
             if approve:
-                self.ledger(db, uid, row["amount"], "deposit", did, bank_ref)
-                referrer = db.execute("SELECT referrer FROM users WHERE id=?", (uid,)).fetchone()[0]
-                if referrer and self.referral_reward and db.execute(
-                    "INSERT OR IGNORE INTO referral_rewards VALUES(?)", (uid,)
-                ).rowcount:
-                    self.ledger(db, referrer, self.referral_reward, "referral", uid)
-                    self.notify(db, referrer, f"🎁 Thưởng giới thiệu {money(self.referral_reward)}.")
-            status = "đã được duyệt" if approve else "đã bị từ chối"
-            self.notify(db, uid, f'Yêu cầu nạp {row["memo"]} ({money(row["amount"])}) {status}.\n{note}'.strip())
+                if db.execute("SELECT 1 FROM deposits WHERE bank_ref=?", (bank_ref,)).fetchone():
+                    raise ShopError("Mã giao dịch ngân hàng đã được dùng.")
+                receipt = db.execute("SELECT * FROM bank_receipts WHERE bank_ref=?", (bank_ref,)).fetchone()
+                if receipt and (receipt["deposit_id"] not in (None, did) or receipt["amount"] != row["amount"]
+                                or row["bank_account"] and row["bank_account"] != receipt["account"]
+                                or row["bank_gateway"] and row["bank_gateway"] != receipt["gateway"]):
+                    raise ShopError("Giao dịch ngân hàng đã lưu không khớp yêu cầu nạp.")
+                if receipt:
+                    db.execute("UPDATE bank_receipts SET deposit_id=?,result='manual' WHERE bank_ref=?",
+                               (did, bank_ref))
+            self._settle_deposit(db, row, approve, bank_ref, note)
+
+    def reconcile_deposit(self, event, *, account, gateway):
+        with self.connect(write=True) as db:
+            reference = event["reference"]
+            prior = db.execute("SELECT 1 FROM bank_receipts WHERE provider_id=? OR bank_ref=?",
+                               (event["id"], reference)).fetchone()
+            if prior:
+                return "duplicate"
+            row = db.execute("SELECT * FROM deposits WHERE memo=?", (event["memo"],)).fetchone()
+            settled = db.execute("SELECT id FROM deposits WHERE bank_ref=?", (reference,)).fetchone()
+            if settled:
+                result = "duplicate"
+            elif event["account"] != account or event["gateway"] != gateway:
+                result = "wrong_account"
+            elif not row:
+                result = "unmatched"
+            elif not reference:
+                result = "missing_ref"
+            elif row["status"] != "pending":
+                result = "closed_request"
+            elif row["bank_account"] != account or row["bank_gateway"] != gateway:
+                result = "destination_changed"
+            elif row["amount"] != event["amount"]:
+                result = "amount_mismatch"
+            elif not db.execute("SELECT 1 FROM users WHERE id=? AND blocked=0", (row["user_id"],)).fetchone():
+                result = "blocked_user"
+            else:
+                result = "credited"
+                self._settle_deposit(db, row, True, reference, "Đã đối soát tự động qua SePay.")
+            db.execute("""INSERT INTO bank_receipts(provider_id,bank_ref,deposit_id,amount,account,gateway,memo,result)
+                          VALUES(?,?,?,?,?,?,?,?)""",
+                       (event["id"], reference, row["id"] if row else None, event["amount"], event["account"],
+                        event["gateway"], event["memo"], result))
+            return result
 
     def ticket(self, uid, kind, details, oid=None):
         details = details.strip()

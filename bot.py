@@ -6,6 +6,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from bank_payments import BankConfig, qr_png
 from shop import BRAND, DEMO_CREDIT, MAX_QUANTITY, WALLET_LABELS, ShopError, integer, money, payment_units, positive_id, tier_pairs
 
 COMMANDS = {
@@ -44,8 +45,8 @@ class Telegram:
             raise ValueError("TELEGRAM_BOT_TOKEN không đúng định dạng.")
         self.base = f"https://api.telegram.org/bot{token}/"
 
-    def call(self, method, payload, document=None):
-        if document is None:
+    def call(self, method, payload, document=None, *, photo=None):
+        if document is None and photo is None:
             data = json.dumps(payload).encode()
             content_type = "application/json"
         else:
@@ -54,11 +55,17 @@ class Telegram:
                 f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
                 for key, value in payload.items()
             ]
-            filename, contents = document
+            if photo is None:
+                filename, contents = document
+                attachment, mime = "document", "text/plain; charset=utf-8"
+                contents = contents.encode()
+            else:
+                filename, contents = photo
+                attachment, mime = "photo", "image/png"
             parts.extend([
-                f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{filename}"'
-                '\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n'.encode(),
-                contents.encode(), f'\r\n--{boundary}--\r\n'.encode(),
+                (f'--{boundary}\r\nContent-Disposition: form-data; name="{attachment}"; filename="{filename}"'
+                 f'\r\nContent-Type: {mime}\r\n\r\n').encode(),
+                contents, f'\r\n--{boundary}--\r\n'.encode(),
             ])
             data = b"".join(parts)
             content_type = f"multipart/form-data; boundary={boundary}"
@@ -88,7 +95,7 @@ class Bot:
         self.shop = shop
         self.api = api
         self.username = ""
-        self.bank = [os.getenv(var, "").strip() for var in ("BANK_NAME", "BANK_ACCOUNT", "BANK_HOLDER")]
+        self.bank = BankConfig.load()
         self.support = os.getenv("SUPPORT_TELEGRAM", "").strip().lstrip("@")
         self.news = os.getenv("NEWS_CHANNEL", "").strip().lstrip("@")
         self.partner_url = os.getenv("ADMIN_ORIGIN", "").strip().rstrip("/")
@@ -390,7 +397,7 @@ class Chat:
         rows = [[button(self.tr("Nạp tiền", "Top up"), "deposit")],
                 [button(self.tr("Lịch sử giao dịch", "Wallet history"), "ledger:0")]]
         pending = self.shop.query("""SELECT id,amount FROM deposits WHERE user_id=?
-                                     AND status='pending' ORDER BY id DESC""", self.uid)
+                                     AND target='wallet' AND status='pending' ORDER BY id DESC""", self.uid)
         for dep in pending:
             rows.append([button(f'#{dep["id"]} · {money(dep["amount"])}', f'deposit_detail:{dep["id"]}')])
         balance = self.tr(f'💰 Số dư · {money(user["balance"])}', f'💰 Balance · {money(user["balance"])}')
@@ -400,7 +407,7 @@ class Chat:
         self.send(balance, rows)
 
     def deposit_menu(self):
-        if not all(self.bot.bank):
+        if not self.bot.bank.ready:
             self.send(self.tr("Shop chưa cấu hình tài khoản nhận chuyển khoản.",
                               "Bank transfer is not configured yet."))
             return
@@ -411,20 +418,51 @@ class Chat:
                           "Choose an amount for a VND bank transfer."), rows)
 
     def new_deposit(self, amount):
-        if not all(self.bot.bank):
+        if not self.bot.bank.ready:
             raise ShopError("Shop chưa cấu hình tài khoản nhận chuyển khoản.")
-        self.deposit_detail(self.shop.deposit(self.uid, amount, self.request_key))
+        self.deposit_detail(self.shop.deposit(self.uid, amount, self.request_key, bank=self.bot.bank.deposit_fields()))
 
     def deposit_detail(self, row):
-        bank, number, name = self.bot.bank
+        bank = row["bank_name"] or self.bot.bank.name
+        number = row["bank_account"] or self.bot.bank.account
+        name = row["bank_holder"] or self.bot.bank.holder
         details = self.tr(
             f'Nạp {money(row["amount"])} qua chuyển khoản\nNgân hàng: {bank}\nSố tài khoản: {number}\n'
             f'Chủ tài khoản: {name}\nNội dung: {row["memo"]}\nVí được cộng tiền sau khi shop đối soát.',
             f'Transfer {money(row["amount"])}\nBank: {bank}\nAccount: {number}\n'
             f'Account holder: {name}\nReference: {row["memo"]}\nYour balance updates after reconciliation.',
         )
-        self.send(details, [[button(self.tr("Hủy yêu cầu chưa chuyển", "Cancel unpaid request"),
+        self.send(details, [[button(self.tr("Kiểm tra tiền đã về", "Check transfer status"), f'deposit_check:{row["id"]}')],
+                            [button(self.tr("Hủy yêu cầu chưa chuyển", "Cancel unpaid request"),
                                     f'cancel_deposit:{row["id"]}')]])
+        if row["bank_bin"]:
+            try:
+                self.bot.api.call("sendPhoto", {"chat_id": self.uid, "caption": f'VietQR · {row["memo"]}'},
+                                  photo=("vietqr.png", qr_png(row)))
+            except TelegramError:
+                self.send(self.tr("Chưa gửi được ảnh QR. Bạn có thể dùng thông tin chuyển khoản phía trên.",
+                                  "The QR image is unavailable. You can use the transfer details above."))
+
+    def deposit_check(self, did):
+        deposit = self.shop.one("SELECT * FROM deposits WHERE id=? AND user_id=? AND target='wallet'", did, self.uid)
+        if not deposit:
+            raise ShopError("Không tìm thấy yêu cầu nạp của bạn.")
+        status = deposit["status"]
+        expected = money(deposit["amount"])
+        if status == "approved":
+            self.send(self.tr(f"Đã nhận và cộng ví {expected}.", f"Received and credited {expected}."))
+        elif status == "pending":
+            mismatch = self.shop.one("""SELECT amount FROM bank_receipts WHERE deposit_id=? AND result='amount_mismatch'
+                                       ORDER BY created DESC,provider_id DESC LIMIT 1""", did)
+            message = self.tr("Chưa có giao dịch khớp để cộng ví.", "No matching transfer has been credited yet.")
+            if mismatch:
+                received = money(mismatch["amount"])
+                message = self.tr(f"Đã ghi nhận {received}, yêu cầu {expected}. Đang chờ đối soát.",
+                                  f"Received {received}, expected {expected}. Waiting for review.")
+            self.send(message, [[button(self.tr("Kiểm tra lại", "Check again"), f"deposit_check:{did}")]])
+        else:
+            self.send(self.tr("Yêu cầu nạp đã đóng. Dùng /contact nếu bạn đã chuyển khoản.",
+                              "The request is closed. Use /contact if you sent a transfer."))
 
     def history(self, page=0, ledger=False):
         if ledger:
@@ -544,11 +582,13 @@ class Chat:
             self.prompt("amount", f"Nhập số tiền VND (tối thiểu {money(self.shop.min_deposit)}).",
                         f"Enter a VND amount (minimum {money(self.shop.min_deposit)}).")
         elif cmd == "deposit_detail":
-            row = self.shop.one("SELECT * FROM deposits WHERE user_id=? AND id=? AND status='pending'",
+            row = self.shop.one("SELECT * FROM deposits WHERE user_id=? AND id=? AND target='wallet' AND status='pending'",
                                 self.uid, positive_id(arg))
-            if not row or not all(self.bot.bank):
+            if not row or not (row["bank_account"] or self.bot.bank.ready):
                 raise ShopError("Yêu cầu không còn khả dụng.")
             self.deposit_detail(row)
+        elif cmd == "deposit_check":
+            self.deposit_check(positive_id(arg))
         elif cmd == "cancel_deposit":
             self.shop.cancel_deposit(self.uid, positive_id(arg))
             self.wallet()

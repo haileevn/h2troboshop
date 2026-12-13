@@ -1,1 +1,2 @@
 cryptography>=46,<53
+qrcode[png]>=8,<9

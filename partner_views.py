@@ -5,9 +5,9 @@ import time
 from datetime import date, datetime, time as day_time, timedelta
 from urllib.parse import urlencode
 
-from partner import DAY, DEMO_FUNDS, MAX_DEMO_BALANCE, STATES, TEST_CUSTOMER, TZ, Partner, points, timestamp
+from partner import DAY, DEMO_FUNDS, MAX_DEMO_BALANCE, STATES, TEST_CUSTOMER, TZ, Partner, points, request_key, timestamp
 from shop import MAX_MONEY, ShopError, integer, money, positive_id
-from web import esc, field, link, table
+from web import STATUS, esc, field, link, table
 
 GROUPS = (
     ("Vận hành", (
@@ -326,10 +326,55 @@ class PartnerWeb:
                                attrs=f'min=1000 max="{MAX_DEMO_BALANCE}"', required=True) + button("Nạp ví vốn demo"),
                          css="inline-form")
         rows = self.shop.query("SELECT * FROM reseller_ledger WHERE owner=? ORDER BY id DESC LIMIT 100", owner)
-        return (metrics((("Số dư", points(account["capital"])), ("Đang giữ", points(0)), ("Khả dụng", points(account["capital"]))))
+        return (self.bank_wallet(owner, session, params)
+                + metrics((("Số dư demo", points(account["capital"])), ("Đang giữ", points(0)), ("Khả dụng demo", points(account["capital"]))))
                 + panel("Nạp vốn thử nghiệm", '<p>Điểm demo được dùng để kiểm tra giá vốn và giao mã mẫu.</p>' + form)
                 + panel("Sổ ví vốn", table(("Thời gian", "Nội dung", "Số điểm"), [
                     (timestamp(r["created"]), esc(STATUS_KIND[r["kind"]]), points(r["amount"])) for r in rows])))
+
+    def bank_wallet(self, owner, session, params):
+        bank = self.admin.bank
+        deposits = self.shop.query("SELECT * FROM deposits WHERE user_id=? AND target='partner' ORDER BY id DESC LIMIT 25", owner)
+        deposit_id = positive_id(params["deposit"]) if params.get("deposit") else None
+        row = (self.shop.one("SELECT * FROM deposits WHERE user_id=? AND target='partner' AND id=?", owner, deposit_id)
+               if deposit_id else next((d for d in deposits if d["status"] == "pending"), None))
+        if deposit_id and not row:
+            raise ShopError("Không tìm thấy yêu cầu nạp Ví vốn của bạn.")
+        balance = self.shop.one("SELECT coalesce(sum(amount),0) AS balance FROM partner_bank_ledger WHERE user_id=?", owner)["balance"]
+        content = f'<p><strong>{money(balance)}</strong> · VND đã đối soát</p>'
+        content += '<p>Số dư VND được ghi vào sổ Ví vốn riêng. Các đơn và gói thuê demo tiếp tục dùng điểm.</p>'
+        if bank.partner_enabled and bank.qr_ready:
+            content += self.form(session, "wallet", "bank_topup",
+                                 field("Số tiền nạp (VND)", "amount", kind="number", required=True,
+                                       attrs=f'min={self.shop.min_deposit} max={MAX_MONEY}')
+                                 + button("Tạo mã VietQR"), css="inline-form")
+        elif not deposits:
+            content += '<p>Shop chưa mở nạp VND cho Ví vốn Partner.</p>'
+        if row:
+            status = STATUS[row["status"]]
+            proof = self.shop.one("""SELECT amount FROM bank_receipts WHERE deposit_id=? AND result='amount_mismatch'
+                                    ORDER BY created DESC,provider_id DESC LIMIT 1""", row["id"])
+            details = f'<p><strong>{esc(row["memo"])}</strong> · {money(row["amount"])} · {esc(status)}</p>'
+            if row["status"] == "pending":
+                if row["bank_bin"]:
+                    details += (f'<img src="{url("wallet/qr", id=row["id"])}" alt="Mã VietQR để nạp ví vốn" '
+                                'width="224" height="224">')
+                details += ('<dl><dt>Ngân hàng</dt><dd>' + esc(row["bank_name"]) + '</dd><dt>Số tài khoản</dt><dd>'
+                            + esc(row["bank_account"]) + '</dd><dt>Chủ tài khoản</dt><dd>' + esc(row["bank_holder"])
+                            + '</dd><dt>Nội dung chuyển khoản</dt><dd>' + esc(row["memo"]) + '</dd></dl>')
+                if proof:
+                    details += f'<p>Đã ghi nhận {money(proof["amount"])}. Số tiền chưa khớp, đang chờ đối soát.</p>'
+                details += '<div class="actions">' + link(url("wallet", deposit=row["id"]), "Kiểm tra tiền đã về", "button secondary")
+                if not self.shop.one("""SELECT 1 FROM bank_receipts WHERE deposit_id=? AND result NOT IN
+                                     ('wrong_account','destination_changed')""", row["id"]):
+                    details += self.form(session, "wallet", "bank_cancel", button("Hủy yêu cầu chưa chuyển", css="secondary"),
+                                         {"id": row["id"]})
+                details += '</div>'
+            content += details
+        if deposits:
+            content += table(("Yêu cầu", "Số tiền", "Trạng thái"), [
+                (link(url("wallet", deposit=d["id"]), d["memo"]), money(d["amount"]), esc(STATUS[d["status"]])) for d in deposits])
+        return panel("Ví vốn Partner · VND", content)
 
     def view_revenue(self, owner, account, session, params):
         days = integer(params.get("days", "30"), 7, 90)
@@ -469,6 +514,16 @@ class PartnerWeb:
         if action == "wallet":
             self.data.fund(owner, data.get("amount"), data.get("req"))
             return "Đã ghi điểm vào ví vốn demo."
+        if action == "bank_topup":
+            bank = self.admin.bank
+            if not bank.partner_enabled or not bank.qr_ready:
+                raise ShopError("Shop chưa mở nạp VND cho Ví vốn Partner.")
+            self.shop.deposit(owner, data.get("amount"), "partner-bank:" + request_key(data.get("req")),
+                              target="partner", bank=bank.deposit_fields())
+            return "Đã tạo yêu cầu nạp Ví vốn. Quét mã hoặc dùng thông tin chuyển khoản phía dưới."
+        if action == "bank_cancel":
+            self.shop.cancel_deposit(owner, positive_id(data.get("id")), target="partner")
+            return "Đã hủy yêu cầu chưa chuyển khoản."
         if action == "simulate":
             state = self.data.customer_credit(owner, TEST_CUSTOMER, data.get("expected"), data.get("received"), data.get("req"))
             return "Ví khách demo đã được cộng." if state == "auto" else "Giao dịch thử đang chờ duyệt."

@@ -27,7 +27,9 @@ Cấu hình của lần cài đặt này dùng [127.0.0.1:8789](http://127.0.0.1
 
 ## Vận hành
 
-Telegram yêu cầu [Telegram Stars](https://core.telegram.org/bots/payments-stars#faq) cho thanh toán hàng số trong ứng dụng. Bản này có ví VND đối soát thủ công, chưa tích hợp Telegram Stars. Chỉ đưa luồng ví VND vào sử dụng cho trường hợp phù hợp với quy định thanh toán của Telegram.
+Telegram yêu cầu [Telegram Stars](https://core.telegram.org/bots/payments-stars#faq) cho thanh toán hàng số trong ứng dụng. Chỉ dùng luồng chuyển khoản VND cho trường hợp phù hợp với chính sách thanh toán của Telegram.
+
+Ví Telegram và Ví vốn Partner có thể tạo VietQR riêng cho từng lệnh nạp. H2T kiểm tra tiền thực nhận qua webhook SePay và cộng đúng ví khi mã nạp, số tiền và tài khoản nhận khớp. [Cấu hình VietQR và SePay](COOLIFY.md#vietqr-và-đối-soát-sepay)
 
 - **Sản phẩm và kho.** Tạo danh mục bằng trường Danh mục của sản phẩm. Tắt hiển thị để ngừng bán. Mỗi dòng nhập kho là nội dung giao cho một lượt mua. Ví dụ `10:45000 25:40000` áp dụng đơn giá tương ứng khi mua từ 10 hoặc 25 vật phẩm của cùng một sản phẩm.
 - **Đối soát nạp tiền.** Khách nhận số tài khoản, số tiền và nội dung chuyển khoản duy nhất. Khi tiền đã về, so khớp cả nội dung và số tiền trên sao kê, rồi nhập mã giao dịch ngân hàng và xác nhận yêu cầu. Một mã giao dịch chỉ được duyệt một lần. Khách nhận thông báo và kiểm tra giao dịch trong Ví.
